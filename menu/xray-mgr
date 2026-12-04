@@ -1,0 +1,1263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# shellcheck disable=SC1090
+source "${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+
+# Exit codes: 0=ok, 1=error, 2=validation, 3=not_found, 4=already_exists
+EXIT_OK=0
+EXIT_ERR=1
+EXIT_VALIDATION=2
+EXIT_NOT_FOUND=3
+EXIT_ALREADY_EXISTS=4
+
+JSON_OUT=0
+[[ "${OUTPUT_FORMAT:-}" == "json" ]] && JSON_OUT=1
+while [[ "${1:-}" == "--json" ]]; do
+    JSON_OUT=1
+    shift
+done
+
+# DB: proto|user|uid|exp|limit_ip|quota_gb|status|lock_until
+CONFIG_PATH="${CONFIG_PATH:-${TUNNEL_XRAY_DIR}/config.json}"
+DB_PATH="${DB_PATH:-${TUNNEL_XRAY_DIR}/accounts.db}"
+NGINX_CONF="${NGINX_CONF:-/etc/nginx/sites-available/tunneling}"
+XRAY_ACCESS_LOG="${XRAY_ACCESS_LOG:-/var/log/xray/access.log}"
+LOGIN_WINDOW="${LOGIN_WINDOW:-180}"
+DIRTY_FLAG="${DIRTY_FLAG:-${TUNNEL_RUN_DIR}/xray-mgr.dirty}"
+KICK_TS_FILE="${USAGE_DIR}/xray_reset.ts"
+SS_METHOD="chacha20-ietf-poly1305"
+
+mkdir -p "$USAGE_DIR" "$(dirname "$DB_PATH")"
+( umask 077; touch "$DB_PATH" )
+
+die_err() {
+    local rc="$1" code="$2" msg="$3"
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn --arg error "$code" --arg message "$msg" '{ok:false, error:$error, message:$message}'
+    else
+        echo "[-] ${msg}" >&2
+    fi
+    exit "$rc"
+}
+
+valid_proto() {
+    case "${1:-}" in
+        vmess|vless|trojan|shadowsocks) return 0 ;;
+        *) die_err "$EXIT_VALIDATION" "invalid_proto" "Protokol tidak valid: ${1:-} (vmess|vless|trojan|shadowsocks)" ;;
+    esac
+}
+
+require_valid_user() {
+    valid_username "${1:-}" || die_err "$EXIT_VALIDATION" "invalid_username" "Username tidak valid atau termasuk nama sistem terlarang: '${1:-}'"
+}
+
+gen_uuid() {
+    local u=""
+    if command -v xray >/dev/null 2>&1; then
+        u=$(xray uuid 2>/dev/null || true)
+    fi
+    if [[ -z "$u" && -r /proc/sys/kernel/random/uuid ]]; then
+        u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)
+    fi
+    if [[ -z "$u" ]] && command -v uuidgen >/dev/null 2>&1; then
+        u=$(uuidgen 2>/dev/null || true)
+    fi
+    if [[ -z "$u" ]]; then
+        local h
+        h=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%08x%08x%08x%08x' "$RANDOM$RANDOM" "$RANDOM$RANDOM" "$RANDOM$RANDOM" "$RANDOM$RANDOM")
+        u="${h:0:8}-${h:8:4}-4${h:13:3}-a${h:17:3}-${h:20:12}"
+    fi
+    printf '%s' "$u"
+}
+
+tags_json() {
+    if [[ "$1" == "shadowsocks" ]]; then
+        echo '["shadowsocks","ss-ws","ss-grpc"]'
+    else
+        jq -cn --arg p "$1" '[($p+"-ws"), ($p+"-grpc"), ($p+"-hu"), ($p+"-xhttp")]'
+    fi
+}
+
+get_host() {
+    local domain="" ip=""
+    if [[ -f "$NGINX_CONF" ]]; then
+        domain=$(awk '/^[[:space:]]*server_name[[:space:]]+/{
+            for (i=2; i<=NF; i++) {
+                gsub(/;$/, "", $i)
+                if ($i != "" && $i != "_" && $i != "yourdomain.com") { print $i; exit }
+            }
+        }' "$NGINX_CONF" 2>/dev/null || true)
+    fi
+    if [[ -n "$domain" && "$domain" != "yourdomain.com" ]]; then
+        echo "$domain"
+        return 0
+    fi
+    if [[ -n "${TUNNEL_PUBLIC_IP:-}" ]] && valid_ipv4 "$TUNNEL_PUBLIC_IP"; then
+        echo "$TUNNEL_PUBLIC_IP"
+        return 0
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        ip=$(curl -fs4 --max-time 4 icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)
+        if valid_ipv4 "$ip"; then
+            echo "$ip"
+            return 0
+        fi
+    fi
+    echo "127.0.0.1"
+}
+
+restart_xray() {
+    if [[ "${XRAY_NO_RESTART:-0}" == "1" ]]; then
+        touch "$DIRTY_FLAG" 2>/dev/null || true
+        return 0
+    fi
+    # Flush trafik sebelum restart agar counter di memori Xray tidak hilang
+    _accounting_locked || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl reset-failed xray >/dev/null 2>&1 || true
+        systemctl restart xray
+    fi
+    local tmp
+    tmp=$(mktemp "${USAGE_DIR}/.xray_reset.ts.XXXXXX" 2>/dev/null || true)
+    if [[ -n "$tmp" ]]; then
+        if date +%s > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$KICK_TS_FILE" 2>/dev/null || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+}
+
+row_of() {
+    env DBU_P="$1" DBU_U="$2" awk -F'|' '$1 == ENVIRON["DBU_P"] && $2 == ENVIRON["DBU_U"] {print; exit}' "$DB_PATH"
+}
+
+uid_owner_of() {
+    env DBU_P="$1" DBU_UID="$2" awk -F'|' '$1 == ENVIRON["DBU_P"] && $3 == ENVIRON["DBU_UID"] {print $2; exit}' "$DB_PATH"
+}
+
+need_acc() {
+    valid_proto "$1"
+    require_valid_user "$2"
+    [[ -n "$(row_of "$1" "$2")" ]] || die_err "$EXIT_NOT_FOUND" "not_found" "Akun ${1} '${2}' tidak ditemukan."
+}
+
+ukey() { echo "xray_${1}_${2}"; }
+
+# db_update <proto> <user> <col> <val> ...   (1-based col, 1..8)
+db_update() {
+    local proto="$1" user="$2"; shift 2
+    (( $# >= 2 && $# % 2 == 0 )) || return 1
+    local dir tmp idx=0 col val
+    dir=$(dirname "$DB_PATH")
+    tmp=$(mktemp "${dir}/.xray-db.XXXXXX") || return 1
+    local -a env_args=( "DBU_PROTO=${proto}" "DBU_USER=${user}" )
+    while (( $# >= 2 )); do
+        col="$1"; val="$2"; shift 2
+        if [[ ! "$col" =~ ^[1-8]$ ]]; then
+            rm -f "$tmp"
+            return 1
+        fi
+        idx=$((idx + 1))
+        env_args+=( "DBU_C_${idx}=${col}" "DBU_V_${idx}=${val}" )
+    done
+    env_args+=( "DBU_N=${idx}" )
+    if env "${env_args[@]}" awk -F'|' -v OFS='|' '
+        BEGIN {
+            p = ENVIRON["DBU_PROTO"]
+            u = ENVIRON["DBU_USER"]
+            n = ENVIRON["DBU_N"] + 0
+            for (k = 1; k <= n; k++) {
+                cols[k] = ENVIRON["DBU_C_" k] + 0
+                vals[k] = ENVIRON["DBU_V_" k]
+            }
+        }
+        $1 == p && $2 == u {
+            for (i = NF + 1; i <= 8; i++) $i = ""
+            if ($5 == "") $5 = 0; if ($6 == "") $6 = 0; if ($7 == "") $7 = "ACTIVE"; if ($8 == "") $8 = 0
+            for (k = 1; k <= n; k++) $(cols[k]) = vals[k]
+        }
+        { print }' "$DB_PATH" > "$tmp"; then
+        if [[ -s "$tmp" || ! -s "$DB_PATH" ]]; then
+            if ! safe_write_file "$DB_PATH" "$tmp" 600 --allow-empty; then
+                rm -f "$tmp"
+                return 1
+            fi
+        fi
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+}
+
+# ------------------------------------------------------------ CONFIG XRAY
+xray_service_ug() {
+    local u="" g=""
+    if command -v systemctl >/dev/null 2>&1; then
+        u=$(systemctl show -p User --value xray 2>/dev/null || true)
+        g=$(systemctl show -p Group --value xray 2>/dev/null || true)
+    fi
+    if [[ -z "$u" ]]; then
+        if id xray >/dev/null 2>&1; then u="xray"; else u="nobody"; fi
+    fi
+    if [[ -z "$g" ]]; then
+        g=$(id -gn "$u" 2>/dev/null || echo nogroup)
+    fi
+    echo "${u}:${g}"
+}
+
+write_xray_config() {
+    local tmp="$1" ug
+    [[ -s "$tmp" ]] || return 1
+    jq empty "$tmp" >/dev/null 2>&1 || return 1
+    if command -v xray >/dev/null 2>&1; then
+        if ! xray run -test -config "$tmp" >/dev/null 2>&1; then
+            return 1
+        fi
+    fi
+    safe_write_json "$CONFIG_PATH" "$tmp" 640 || return 1
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        ug=$(xray_service_ug 2>/dev/null || true)
+        if [[ -n "$ug" ]]; then
+            chown "root:${ug#*:}" "$CONFIG_PATH" 2>/dev/null || chown "$ug" "$CONFIG_PATH" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Pastikan config punya access log, trustedXForwardedFor, policy stats, outbound "blocked", & rule SSRF loopback/private.
+_ensure_config_locked() {
+    [[ -f "$CONFIG_PATH" ]] || return 0
+    local log_dir ug cur_ug perm_changed=0
+    log_dir=$(dirname "$XRAY_ACCESS_LOG")
+    ug=$(xray_service_ug)
+    mkdir -p "$log_dir"
+    touch "$XRAY_ACCESS_LOG"
+    cur_ug=$(stat -c '%U:%G' "$XRAY_ACCESS_LOG" 2>/dev/null || true)
+    if [[ "$cur_ug" != "$ug" ]] || [[ "$(stat -c '%U:%G' "$log_dir" 2>/dev/null || true)" != "$ug" ]]; then
+        perm_changed=1
+    fi
+    chmod 755 "$log_dir" 2>/dev/null || true
+    chmod 644 "$XRAY_ACCESS_LOG" 2>/dev/null || true
+    chown "$ug" "$log_dir" "$XRAY_ACCESS_LOG" 2>/dev/null || true
+
+    local tmp ss_def idle_secs=3600
+    if [[ "${IDLE_DISCONNECT_ENABLED:-0}" -eq 1 ]]; then
+        idle_secs=$(( ${IDLE_KICK_MINS:-5} * 60 ))
+        (( idle_secs < 60 )) && idle_secs=60
+    fi
+    tmp=$(mktemp "$(dirname "$CONFIG_PATH")/.xray-cfg.XXXXXX") || return 1
+    ss_def=$(gen_uuid | tr -d '-')
+    ss_def="${ss_def:0:16}"
+    if ! jq --arg al "$XRAY_ACCESS_LOG" --argjson ci "$idle_secs" --arg ss_def "$ss_def" --arg ss_m "$SS_METHOD" '
+        .log = ((.log // {})
+            | if ((.access // "") == "" or .access == "none") then .access = $al else . end
+            | if ((.loglevel // "") == "" or .loglevel == "none") then .loglevel = "warning" else . end)
+        | .stats = (.stats // {})
+        | .policy = ((.policy // {}) | .levels = ((.levels // {}) | .["0"] = ((.["0"] // {}) + {"handshake":4,"connIdle":$ci,"uplinkOnly":2,"downlinkOnly":5,"statsUserUplink":true,"statsUserDownlink":true,"statsUserOnline":true})))
+        | ((.inbounds // []) | map(select(.tag == "shadowsocks")) | .[0].settings.clients // []) as $ss_raw
+        | (if ($ss_raw | length) > 0 then $ss_raw else [{"password": $ss_def, "method": $ss_m, "level": 0, "email": "ss_default"}] end) as $ss_clients
+        | .inbounds = (
+            (.inbounds // [])
+            + (if any((.inbounds // [])[]; .tag == "ss-ws") then [] else [{
+                "port": 10099,
+                "listen": "127.0.0.1",
+                "protocol": "shadowsocks",
+                "settings": { "clients": $ss_clients, "network": "tcp,udp" },
+                "streamSettings": {
+                    "network": "ws",
+                    "wsSettings": { "path": "/ss-ws" },
+                    "sockopt": { "trustedXForwardedFor": ["X-Real-IP", "X-Forwarded-For"] }
+                },
+                "tag": "ss-ws"
+              }] end)
+            + (if any((.inbounds // [])[]; .tag == "ss-grpc") then [] else [{
+                "port": 10100,
+                "listen": "127.0.0.1",
+                "protocol": "shadowsocks",
+                "settings": { "clients": $ss_clients, "network": "tcp,udp" },
+                "streamSettings": {
+                    "network": "grpc",
+                    "grpcSettings": { "serviceName": "ss-grpc" },
+                    "sockopt": { "trustedXForwardedFor": ["X-Real-IP", "X-Forwarded-For"] }
+                },
+                "tag": "ss-grpc"
+              }] end)
+          )
+        | .inbounds = ((.inbounds // []) | map(
+            if (.listen == "127.0.0.1" and ((.streamSettings.network // "") as $n | ["ws","grpc","httpupgrade","xhttp"] | index($n))) then
+                .streamSettings.sockopt = ((.streamSettings.sockopt // {}) | .trustedXForwardedFor = ["X-Real-IP", "X-Forwarded-For"])
+            else . end))
+        | .outbounds = (if any((.outbounds // [])[]; .tag == "blocked") then .outbounds
+                        else ((.outbounds // []) + [{"protocol":"blackhole","tag":"blocked"}]) end)
+        | ({"type":"field","ip":["127.0.0.0/8","::1/128","169.254.0.0/16","fe80::/10","geoip:private"],"outboundTag":"blocked"}) as $ssrf
+        | .routing = (.routing // {})
+        | .routing.rules = (
+            (.routing.rules // []) as $rules
+            | if any($rules[]; .outboundTag == "blocked" and ((.ip // []) | index("127.0.0.0/8"))) then
+                $rules
+              else
+                (($rules | map(.outboundTag == "api") | index(true)) // -1) as $api_idx
+                | if $api_idx >= 0 then
+                    $rules[0:($api_idx + 1)] + [$ssrf] + $rules[($api_idx + 1):]
+                  else
+                    [$ssrf] + $rules
+                  end
+              end
+          )
+    ' "$CONFIG_PATH" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ -s "$tmp" ]] && jq empty "$tmp" >/dev/null 2>&1 && ! cmp -s "$tmp" "$CONFIG_PATH"; then
+        if ! write_xray_config "$tmp"; then
+            rm -f "$tmp"
+            die_err "$EXIT_ERR" "config_invalid" "Validasi config Xray gagal; perubahan dibatalkan."
+        fi
+        rm -f "$tmp"
+        restart_xray
+        [[ "$JSON_OUT" -eq 1 ]] || echo "[+] Config xray diperbarui (access log + loglevel warning + real IP + SSRF/outbound blocked)."
+    else
+        rm -f "$tmp"
+        chmod 640 "$CONFIG_PATH" 2>/dev/null || true
+        if [[ $perm_changed -eq 1 ]]; then
+            xray api restartlogger --server=127.0.0.1:10085 >/dev/null 2>&1 || restart_xray
+            [[ "$JSON_OUT" -eq 1 ]] || echo "[+] Permission log xray diperbaiki (${ug}) dan logger direstart."
+        else
+            [[ "$JSON_OUT" -eq 1 ]] || echo "[+] Config xray sudah up-to-date."
+        fi
+    fi
+}
+cmd_ensure_config() { tunnel_with_lock xray _ensure_config_locked; }
+
+# Kuota habis => rute user ke blackhole (hanya kelola rule blocked yang memiliki key "user").
+sync_block_rule() {
+    [[ -f "$CONFIG_PATH" ]] || return 1
+    local emails="" proto user _uid _exp _lip qgb st _lu
+    while IFS='|' read -r proto user _uid _exp _lip qgb st _lu; do
+        [[ -z "$proto" || -z "$user" || "${st:-ACTIVE}" != "ACTIVE" ]] && continue
+        [[ "${qgb:-0}" =~ ^[0-9]+$ ]] || qgb=0
+        quota_is_full "$(get_bytes "$(ukey "$proto" "$user")")" "$qgb" && emails+="${proto}_${user}"$'\n'
+    done < "$DB_PATH"
+    local em_json tmp
+    em_json=$(printf '%s' "$emails" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+    tmp=$(mktemp "$(dirname "$CONFIG_PATH")/.xray-cfg.XXXXXX") || return 1
+    if ! jq --argjson em "$em_json" '
+        .routing = (.routing // {})
+        | .routing.rules = ((.routing.rules // []) | map(select((.outboundTag == "blocked" and has("user")) | not)))
+        | if ($em | length) > 0 then .routing.rules += [{"type":"field","user":$em,"outboundTag":"blocked"}] else . end
+    ' "$CONFIG_PATH" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ -s "$tmp" ]] && jq empty "$tmp" >/dev/null 2>&1 && ! cmp -s "$tmp" "$CONFIG_PATH"; then
+        if write_xray_config "$tmp"; then
+            rm -f "$tmp"
+            return 0
+        fi
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+_apply_block_locked() {
+    if sync_block_rule; then
+        restart_xray
+    fi
+}
+apply_block() { tunnel_with_lock xray _apply_block_locked; }
+
+add_to_config() {
+    [[ -f "$CONFIG_PATH" ]] || return 1
+    local proto="$1" user="$2" uid="$3" tags email tmp
+    tags=$(tags_json "$proto"); email="${proto}_${user}"
+    tmp=$(mktemp "$(dirname "$CONFIG_PATH")/.xray-cfg.XXXXXX") || return 1
+    case "$proto" in
+        vless)
+            jq --argjson tags "$tags" --arg uid "$uid" --arg email "$email" '
+                .inbounds |= map(if (.tag as $t | $tags | index($t)) then .settings.clients = ([(.settings.clients // [])[] | select(.email != $email and .id != $uid)] + [{"id": $uid, "level": 0, "email": $email}]) else . end)' "$CONFIG_PATH" > "$tmp" || { rm -f "$tmp"; return 1; } ;;
+        vmess)
+            jq --argjson tags "$tags" --arg uid "$uid" --arg email "$email" '
+                .inbounds |= map(if (.tag as $t | $tags | index($t)) then .settings.clients = ([(.settings.clients // [])[] | select(.email != $email and .id != $uid)] + [{"id": $uid, "alterId": 0, "level": 0, "email": $email}]) else . end)' "$CONFIG_PATH" > "$tmp" || { rm -f "$tmp"; return 1; } ;;
+        trojan)
+            jq --argjson tags "$tags" --arg uid "$uid" --arg email "$email" '
+                .inbounds |= map(if (.tag as $t | $tags | index($t)) then .settings.clients = ([(.settings.clients // [])[] | select(.email != $email and .password != $uid)] + [{"password": $uid, "level": 0, "email": $email}]) else . end)' "$CONFIG_PATH" > "$tmp" || { rm -f "$tmp"; return 1; } ;;
+        shadowsocks)
+            jq --argjson tags "$tags" --arg uid "$uid" --arg email "$email" --arg m "$SS_METHOD" '
+                .inbounds |= map(if (.tag as $t | $tags | index($t)) then .settings.clients = ([(.settings.clients // [])[] | select(.email != $email and .password != $uid)] + [{"password": $uid, "method": $m, "level": 0, "email": $email}]) else . end)' "$CONFIG_PATH" > "$tmp" || { rm -f "$tmp"; return 1; } ;;
+    esac
+    if ! write_xray_config "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+}
+
+remove_from_config() {
+    [[ -f "$CONFIG_PATH" ]] || return 1
+    local proto="$1" uid="${2:-}" user="${3:-}" tags email tmp key="id"
+    tags=$(tags_json "$proto"); email="${proto}_${user}"
+    tmp=$(mktemp "$(dirname "$CONFIG_PATH")/.xray-cfg.XXXXXX") || return 1
+    [[ "$proto" == "trojan" || "$proto" == "shadowsocks" ]] && key="password"
+    if ! jq --argjson tags "$tags" --arg uid "$uid" --arg email "$email" --arg user "$user" --arg key "$key" '
+        .inbounds |= map(
+            if (.tag as $t | $tags | index($t)) then
+                .settings.clients = ((.settings.clients // []) | map(select(
+                    (($uid == "" or .[$key] != $uid) and ($user == "" or (.email != $email and .email != $user))))))
+            else . end)' "$CONFIG_PATH" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ -s "$tmp" ]] && jq empty "$tmp" >/dev/null 2>&1 && ! cmp -s "$tmp" "$CONFIG_PATH"; then
+        if write_xray_config "$tmp"; then
+            rm -f "$tmp"
+            return 0
+        fi
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+vmess_b64() {
+    local ps="$1" host="$2" port="$3" uid="$4" net="$5" path="$6" tls="$7"
+    local j b64
+    if [[ "$tls" == "tls" ]]; then
+        j=$(jq -cn --arg ps "$ps" --arg add "$host" --arg port "$port" --arg id "$uid" --arg net "$net" --arg path "$path" \
+            '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:$net,type:"none",host:$add,path:$path,tls:"tls",sni:$add}')
+    else
+        j=$(jq -cn --arg ps "$ps" --arg add "$host" --arg port "$port" --arg id "$uid" --arg net "$net" --arg path "$path" \
+            '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",scy:"auto",net:$net,type:"none",host:$add,path:$path,tls:""}')
+    fi
+    b64=$(printf '%s' "$j" | base64 -w 0 2>/dev/null || printf '%s' "$j" | base64 | tr -d '\r\n')
+    printf 'vmess://%s' "$b64"
+}
+
+build_links() {
+    local proto="$1" user="$2" uid="$3" host="$4"
+    local p_ws="/${proto}" p_grpc="${proto}-grpc" p_hu="/${proto}-hu" p_xhttp="/${proto}-xhttp"
+    LINK_WS_TLS=""; LINK_WS_HTTP=""; LINK_GRPC=""; LINK_HU_TLS=""; LINK_HU_HTTP=""; LINK_XHTTP_TLS=""; LINK_XHTTP_HTTP=""
+    LINK_SS_WS_TLS=""; LINK_SS_WS_HTTP=""; LINK_SS_GRPC=""; LINK_SS_DIRECT=""
+    case "$proto" in
+        vless)
+            LINK_WS_TLS="vless://${uid}@${host}:443?type=ws&encryption=none&host=${host}&path=%2F${proto}&security=tls&sni=${host}#${user}"
+            LINK_WS_HTTP="vless://${uid}@${host}:80?type=ws&encryption=none&host=${host}&path=%2F${proto}&security=none#${user}"
+            LINK_GRPC="vless://${uid}@${host}:443?type=grpc&encryption=none&serviceName=${p_grpc}&mode=gun&security=tls&sni=${host}#${user}"
+            LINK_HU_TLS="vless://${uid}@${host}:443?type=httpupgrade&encryption=none&host=${host}&path=%2F${proto}-hu&security=tls&sni=${host}#${user}"
+            LINK_HU_HTTP="vless://${uid}@${host}:80?type=httpupgrade&encryption=none&host=${host}&path=%2F${proto}-hu&security=none#${user}"
+            LINK_XHTTP_TLS="vless://${uid}@${host}:443?type=xhttp&encryption=none&host=${host}&path=%2F${proto}-xhttp&mode=auto&security=tls&sni=${host}#${user}"
+            LINK_XHTTP_HTTP="vless://${uid}@${host}:80?type=xhttp&encryption=none&host=${host}&path=%2F${proto}-xhttp&mode=auto&security=none#${user}"
+            ;;
+        trojan)
+            LINK_WS_TLS="trojan://${uid}@${host}:443?type=ws&host=${host}&path=%2F${proto}&security=tls&sni=${host}#${user}"
+            LINK_WS_HTTP="trojan://${uid}@${host}:80?type=ws&host=${host}&path=%2F${proto}&security=none#${user}"
+            LINK_GRPC="trojan://${uid}@${host}:443?type=grpc&serviceName=${p_grpc}&mode=gun&security=tls&sni=${host}#${user}"
+            LINK_HU_TLS="trojan://${uid}@${host}:443?type=httpupgrade&host=${host}&path=%2F${proto}-hu&security=tls&sni=${host}#${user}"
+            LINK_HU_HTTP="trojan://${uid}@${host}:80?type=httpupgrade&host=${host}&path=%2F${proto}-hu&security=none#${user}"
+            LINK_XHTTP_TLS="trojan://${uid}@${host}:443?type=xhttp&host=${host}&path=%2F${proto}-xhttp&mode=auto&security=tls&sni=${host}#${user}"
+            LINK_XHTTP_HTTP="trojan://${uid}@${host}:80?type=xhttp&host=${host}&path=%2F${proto}-xhttp&mode=auto&security=none#${user}"
+            ;;
+        vmess)
+            LINK_WS_TLS=$(vmess_b64 "${user}" "$host" "443" "$uid" "ws" "$p_ws" "tls")
+            LINK_WS_HTTP=$(vmess_b64 "${user}" "$host" "80" "$uid" "ws" "$p_ws" "")
+            LINK_GRPC=$(vmess_b64 "${user}" "$host" "443" "$uid" "grpc" "$p_grpc" "tls")
+            LINK_HU_TLS=$(vmess_b64 "${user}" "$host" "443" "$uid" "httpupgrade" "$p_hu" "tls")
+            LINK_HU_HTTP=$(vmess_b64 "${user}" "$host" "80" "$uid" "httpupgrade" "$p_hu" "")
+            LINK_XHTTP_TLS=$(vmess_b64 "${user}" "$host" "443" "$uid" "xhttp" "$p_xhttp" "tls")
+            LINK_XHTTP_HTTP=$(vmess_b64 "${user}" "$host" "80" "$uid" "xhttp" "$p_xhttp" "")
+            ;;
+        shadowsocks)
+            local b64
+            b64=$(printf '%s' "${SS_METHOD}:${uid}" | base64 -w 0 2>/dev/null || printf '%s' "${SS_METHOD}:${uid}" | base64 | tr -d '\r\n')
+            LINK_SS_WS_TLS="ss://${b64}@${host}:443?plugin=v2ray-plugin%3Btls%3Bmux%3D0%3Bmode%3Dwebsocket%3Bpath%3D%2Fss-ws%3Bhost%3D${host}#${user}"
+            LINK_SS_WS_HTTP="ss://${b64}@${host}:80?plugin=v2ray-plugin%3Bmux%3D0%3Bmode%3Dwebsocket%3Bpath%3D%2Fss-ws%3Bhost%3D${host}#${user}"
+            LINK_SS_GRPC="ss://${b64}@${host}:443?plugin=xray-plugin%3Btls%3Bmux%3D0%3Bmode%3Dgrpc%3BserviceName%3Dss-grpc%3Bhost%3D${host}#${user}"
+            LINK_SS_DIRECT="ss://${b64}@${host}:8388#${user}"
+            ;;
+    esac
+}
+
+emit_account_json() {
+    local proto="$1" user="$2" uid="$3" st="$4" exp_epoch="$5" exp_date="$6" lip="$7" qgb="$8" used_bytes="$9" host="${10}"
+    local bug="${BUG_HOST:-Masukan_Bug}" links_json
+    build_links "$proto" "$user" "$uid" "$host"
+    if [[ "$proto" == "shadowsocks" ]]; then
+        links_json=$(jq -cn \
+            --arg ss_direct "$LINK_SS_DIRECT" \
+            --arg ss_ws_tls "$LINK_SS_WS_TLS" \
+            --arg ss_ws_ntls "$LINK_SS_WS_HTTP" \
+            --arg ss_grpc "$LINK_SS_GRPC" \
+            '{ss_direct:$ss_direct, ss_ws_tls:$ss_ws_tls, ss_ws_ntls:$ss_ws_ntls, ss_grpc:$ss_grpc}')
+    else
+        links_json=$(jq -cn \
+            --arg ws_tls "$LINK_WS_TLS" \
+            --arg ws_ntls "$LINK_WS_HTTP" \
+            --arg grpc "$LINK_GRPC" \
+            --arg hu_tls "$LINK_HU_TLS" \
+            --arg hu_ntls "$LINK_HU_HTTP" \
+            --arg xhttp_tls "$LINK_XHTTP_TLS" \
+            --arg xhttp_ntls "$LINK_XHTTP_HTTP" \
+            '{ws_tls:$ws_tls, ws_ntls:$ws_ntls, grpc:$grpc, hu_tls:$hu_tls, hu_ntls:$hu_ntls, xhttp_tls:$xhttp_tls, xhttp_ntls:$xhttp_ntls}')
+    fi
+    jq -cn \
+        --arg proto "$proto" \
+        --arg username "$user" \
+        --arg uuid "$uid" \
+        --arg status "$st" \
+        --argjson exp_epoch "$((10#${exp_epoch:-0}))" \
+        --arg exp_date "$exp_date" \
+        --argjson limit_ip "$((10#${lip:-0}))" \
+        --argjson quota_gb "$((10#${qgb:-0}))" \
+        --argjson used_bytes "$((10#${used_bytes:-0}))" \
+        --arg host "$host" \
+        --arg bug_host "$bug" \
+        --argjson links "$links_json" \
+        '{
+            ok: true,
+            type: "xray",
+            proto: $proto,
+            username: $username,
+            uuid: $uuid,
+            status: $status,
+            exp_epoch: $exp_epoch,
+            exp_date: $exp_date,
+            limit_ip: $limit_ip,
+            quota_gb: $quota_gb,
+            used_bytes: $used_bytes,
+            host: $host,
+            bug_host: $bug_host,
+            links: $links
+        }'
+}
+
+# stdin: TSV proto\tusername\tstatus\texp_epoch\texp_date\tlimit_ip\tquota_gb\tused_bytes\tonline_ip\tlock_until
+emit_users_json() {
+    jq -R -s -c '
+        split("\n")
+        | map(select(length > 0) | split("\t") | {
+            proto: .[0],
+            username: .[1],
+            status: .[2],
+            exp_epoch: (.[3] | tonumber),
+            exp_date: .[4],
+            limit_ip: (.[5] | tonumber),
+            quota_gb: (.[6] | tonumber),
+            used_bytes: (.[7] | tonumber),
+            online_ip: (.[8] | tonumber),
+            lock_until: (.[9] | tonumber)
+        })
+        | {ok: true, type: "xray", count: length, users: .}
+    '
+}
+
+print_ss_block() {
+    local user="$1" pass="$2" host="$3" lip_lbl="$4" q_lbl="$5" dur="$6" exp_str="$7" st="$8"
+    local sname="${SCRIPT_NAME:-$CLIENT_NAME}"
+    build_links "shadowsocks" "$user" "$pass" "$host"
+    echo "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
+    printf "┃  %-44s┃\n" "XRAY SHADOWSOCKS ACCOUNT"
+    echo "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+    echo "  Username   : ${user}"
+    echo "  Password   : ${pass}"
+    echo "  Method     : ${SS_METHOD}"
+    echo "  Status     : ${st}"
+    echo "  Limit IP   : ${lip_lbl}"
+    echo "  Quota      : ${q_lbl}"
+    echo "  Expired    : ${dur} (${exp_str})"
+    echo ""
+    echo "  ▸ ENDPOINT & TRANSPORT"
+    echo "  Host       : ${host}"
+    echo "  Port       : 443 (TLS) • 80 (NTLS) • 8388 (TCP/UDP)"
+    echo "  WS         : /ss-ws"
+    echo "  gRPC       : ss-grpc"
+    echo ""
+    echo "  ▸ CONFIG LINKS"
+    printf "  [WS TLS]\n  %s\n\n" "$LINK_SS_WS_TLS"
+    printf "  [WS NTLS]\n  %s\n\n" "$LINK_SS_WS_HTTP"
+    printf "  [gRPC]\n  %s\n\n" "$LINK_SS_GRPC"
+    printf "  [Non-WS 8388]\n  %s\n" "$LINK_SS_DIRECT"
+    echo ""
+    echo "────────────────────────────────────────────────"
+    echo "  Powered by ${sname}"
+}
+
+print_account_block() {
+    local proto="$1" user="$2" uid="$3" host="$4" lip_lbl="$5" q_lbl="$6" dur_label="$7" exp_str="$8" st="$9"
+    local sname="${SCRIPT_NAME:-$CLIENT_NAME}" id_lbl="UUID"
+    if [[ "$proto" == "shadowsocks" ]]; then
+        print_ss_block "$user" "$uid" "$host" "$lip_lbl" "$q_lbl" "$dur_label" "$exp_str" "$st"
+        return 0
+    fi
+    [[ "$proto" == "trojan" ]] && id_lbl="Password"
+    build_links "$proto" "$user" "$uid" "$host"
+    echo "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
+    printf "┃  %-44s┃\n" "XRAY ${proto^^} ACCOUNT"
+    echo "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+    echo "  Username   : ${user}"
+    printf "  %-10s : %s\n" "$id_lbl" "$uid"
+    echo "  Status     : ${st}"
+    echo "  Limit IP   : ${lip_lbl}"
+    echo "  Quota      : ${q_lbl}"
+    echo "  Expired    : ${dur_label} (${exp_str})"
+    echo ""
+    echo "  ▸ ENDPOINT & TRANSPORT"
+    echo "  Host       : ${host}"
+    echo "  Port       : 443 (TLS) • 80 (NTLS)"
+    echo "  WS         : /${proto}"
+    echo "  gRPC       : ${proto}-grpc"
+    echo "  HU         : /${proto}-hu"
+    echo "  XHTTP      : /${proto}-xhttp"
+    echo ""
+    echo "  ▸ CONFIG LINKS"
+    printf "  [WS TLS]\n  %s\n\n" "$LINK_WS_TLS"
+    printf "  [WS NTLS]\n  %s\n\n" "$LINK_WS_HTTP"
+    printf "  [gRPC]\n  %s\n\n" "$LINK_GRPC"
+    printf "  [HU TLS]\n  %s\n\n" "$LINK_HU_TLS"
+    printf "  [HU NTLS]\n  %s\n\n" "$LINK_HU_HTTP"
+    printf "  [XHTTP TLS]\n  %s\n\n" "$LINK_XHTTP_TLS"
+    printf "  [XHTTP NTLS]\n  %s\n" "$LINK_XHTTP_HTTP"
+    echo ""
+    echo "────────────────────────────────────────────────"
+    echo "  Powered by ${sname}"
+}
+
+# ------------------------------------------------------------ USAGE & LOGIN
+# Akumulasi trafik per user dari Xray stats API (counter di-reset tiap query).
+_accounting_locked() {
+    command -v xray >/dev/null 2>&1 || return 0
+    command -v systemctl >/dev/null 2>&1 && systemctl is-active xray >/dev/null 2>&1 || return 0
+    local json email bytes
+    json=$(xray api statsquery --server=127.0.0.1:10085 -pattern "user>>>" -reset 2>/dev/null || true)
+    [[ -z "$json" ]] && return 0
+    while IFS='|' read -r email bytes; do
+        [[ -z "$email" || ! "$bytes" =~ ^[0-9]+$ || "$bytes" -eq 0 ]] && continue
+        atomic_add_bytes "xray_${email}" "$bytes" || true
+    done < <(printf '%s' "$json" | jq -r '.stat[]? | select(.value != null and (.name | test(">>>traffic>>>(up|down)link$"))) | "\(.name | split(">>>")[1])|\(.value)"' 2>/dev/null || true)
+}
+cmd_accounting() { tunnel_with_lock xray _accounting_locked; }
+
+# "email jumlah_ip" — gabungan IP aktif real-time (statsonlineiplist) + access log dalam LOGIN_WINDOW detik terakhir
+cmd_login_counts() {
+    local now_ts cutoff_ts rst_ts=0 cutoff proto user _uid _exp _lip _qgb st _lu email
+    now_ts=$(date +%s)
+    cutoff_ts=$((now_ts - LOGIN_WINDOW))
+    if [[ -f "$KICK_TS_FILE" ]]; then
+        rst_ts=$(cat "$KICK_TS_FILE" 2>/dev/null || true)
+        [[ "$rst_ts" =~ ^[0-9]+$ && "$rst_ts" -gt "$cutoff_ts" ]] && cutoff_ts="$rst_ts"
+    fi
+    cutoff=$(date -d "@${cutoff_ts}" '+%Y/%m/%d %H:%M:%S')
+    {
+        if [[ -f "$XRAY_ACCESS_LOG" && -s "$XRAY_ACCESS_LOG" && -s "$DB_PATH" ]]; then
+            tail -n 30000 "$XRAY_ACCESS_LOG" | awk -v c="$cutoff" -v db="$DB_PATH" '
+                BEGIN {
+                    while ((getline l < db) > 0) {
+                        split(l, f, "|")
+                        if (f[1] != "" && f[2] != "" && (f[7] == "" || f[7] == "ACTIVE")) {
+                            active[f[1] "_" f[2]] = 1
+                        }
+                    }
+                    close(db)
+                }
+                {
+                    if ($0 !~ /[[:space:]]accepted[[:space:]]/) next
+                    d = $1; gsub(/-/, "/", d)
+                    ts = d " " substr($2, 1, 8)
+                    if (ts < c) next
+                    i = index($0, " email: "); if (!i) next
+                    email = substr($0, i + 8); sub(/[ \t\r].*$/, "", email)
+                    if (!(email in active)) next
+                    src = ($3 == "from") ? $4 : $3
+                    sub(/^(tcp|udp):/, "", src)
+                    sub(/:[0-9]+$/, "", src)
+                    gsub(/[\[\]]/, "", src)
+                    sub(/^::ffff:/, "", src)
+                    if (src == "" || src == "::1" || src ~ /^127\./) next
+                    print email, src
+                }'
+        fi
+        if command -v xray >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && systemctl is-active xray >/dev/null 2>&1 && [[ -s "$DB_PATH" ]]; then
+            while IFS='|' read -r proto user _uid _exp _lip _qgb st _lu; do
+                [[ -z "$proto" || -z "$user" || "${st:-ACTIVE}" != "ACTIVE" ]] && continue
+                email="${proto}_${user}"
+                xray api statsonlineiplist --server=127.0.0.1:10085 -email "$email" 2>/dev/null \
+                    | jq -r --arg e "$email" '(.ips // {}) | keys[] | gsub("[\\[\\]]"; "") | sub("^::ffff:"; "") | select(. != "" and . != "::1" and (startswith("127.") | not)) | "\($e) \(.)"' 2>/dev/null || true
+            done < "$DB_PATH"
+        fi
+    } | sort -u | awk '{ c[$1]++ } END { for (e in c) print e, c[e] }'
+}
+
+_trim_access_log_locked() {
+    [[ -f "$XRAY_ACCESS_LOG" ]] || return 0
+    local sz; sz=$(stat -c %s "$XRAY_ACCESS_LOG" 2>/dev/null || echo 0)
+    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+    if [[ "$sz" -gt 20971520 ]]; then
+        local tmp; tmp=$(mktemp) || return 1
+        if tail -n 20000 "$XRAY_ACCESS_LOG" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+            cat "$tmp" > "$XRAY_ACCESS_LOG" 2>/dev/null || true
+        fi
+        rm -f "$tmp"
+    fi
+}
+trim_access_log() { tunnel_with_lock xray _trim_access_log_locked; }
+
+short_tag() { case "$1" in vmess) echo vm ;; vless) echo vl ;; trojan) echo tr ;; shadowsocks) echo ss ;; *) echo "$1" ;; esac; }
+
+cmd_check_users() {
+    cmd_accounting
+    declare -A LC=()
+    local e c
+    while read -r e c; do [[ -n "$e" && "$c" =~ ^[0-9]+$ ]] && LC["$e"]="$c"; done < <(cmd_login_counts)
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        local now; now=$(date +%s)
+        local proto user _uid exp lip qgb st lu used eff_st exp_date
+        while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+            [[ -z "$proto" || -z "$user" ]] && continue
+            [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+            [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+            [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+            [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+            used=$(get_bytes "$(ukey "$proto" "$user")")
+            eff_st="${st:-ACTIVE}"
+            [[ "$exp" -le "$now" ]] && eff_st="EXPIRED"
+            [[ "$eff_st" == "ACTIVE" ]] && quota_is_full "$used" "$qgb" && eff_st="QUOTA_FULL"
+            exp_date=$(date -d "@${exp}" +"%Y-%m-%d %H:%M" 2>/dev/null || echo "-")
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$proto" "$user" "$eff_st" "$exp" "$exp_date" "$lip" "$qgb" "$used" "${LC[${proto}_${user}]:-0}" "$lu"
+        done < "$DB_PATH" | emit_users_json
+        return 0
+    fi
+    if [[ ! -s "$DB_PATH" ]]; then echo "Belum ada akun Xray terdaftar."; return 0; fi
+    local proto user _uid exp lip qgb st _lu
+    while IFS='|' read -r proto user _uid exp lip qgb st _lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+        [[ "${lip:-0}" =~ ^[0-9]+$ ]] || lip=0
+        [[ "${qgb:-0}" =~ ^[0-9]+$ ]] || qgb=0
+        echo "${user} [$(short_tag "$proto")]|$(get_bytes "$(ukey "$proto" "$user")")|${qgb}|${lip}|${LC[${proto}_${user}]:-0}|${st:-ACTIVE}"
+    done < "$DB_PATH" | render_users_table "USER LOGIN XRAY"
+}
+
+# ------------------------------------------------------------ AKUN
+_add_locked() {
+    local proto="$1" user="$2" val="$3" unit="$4" limit_ip="${5:-0}" quota_gb="${6:-0}" custom_uid="${7:-}"
+    valid_proto "$proto"
+    require_valid_user "$user"
+    valid_uint "$val" && [[ "$((10#$val))" -gt 0 ]] || die_err "$EXIT_VALIDATION" "invalid_duration" "Durasi harus angka positif."
+    [[ "$unit" == "d" || "$unit" == "m" ]] || die_err "$EXIT_VALIDATION" "invalid_unit" "Unit durasi harus 'd' atau 'm'."
+    valid_uint "$limit_ip" || die_err "$EXIT_VALIDATION" "invalid_limit_ip" "Limit IP harus angka (0 = unlimited)."
+    valid_uint "$quota_gb" || die_err "$EXIT_VALIDATION" "invalid_quota" "Kuota harus angka (GB, 0 = unlimited)."
+    val=$((10#$val)); limit_ip=$((10#$limit_ip)); quota_gb=$((10#$quota_gb))
+    [[ -n "$(row_of "$proto" "$user")" ]] && die_err "$EXIT_ALREADY_EXISTS" "already_exists" "Akun ${proto} '${user}' sudah ada!"
+
+    local now exp uid host exp_str dur_label lip_lbl q_lbl tmp_db
+    now=$(date +%s)
+    if [[ "$unit" == "m" ]]; then exp=$((now + val * 60)); else exp=$((now + val * 86400)); fi
+
+    custom_uid="${custom_uid#"${custom_uid%%[![:space:]]*}"}"
+    custom_uid="${custom_uid%"${custom_uid##*[![:space:]]}"}"
+    if [[ -n "$custom_uid" ]]; then
+        if [[ ! "$custom_uid" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            die_err "$EXIT_VALIDATION" "invalid_uid" "UUID/Password custom hanya boleh huruf, angka, _ dan -."
+        fi
+        if [[ "$proto" == "vless" || "$proto" == "vmess" ]]; then
+            if [[ ! "$custom_uid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] && (( ${#custom_uid} > 30 )); then
+                die_err "$EXIT_VALIDATION" "invalid_uid" "Custom UUID untuk ${proto^^} maksimal 30 karakter (atau format UUID 36 karakter)."
+            fi
+        elif (( ${#custom_uid} > 64 )); then
+            die_err "$EXIT_VALIDATION" "invalid_uid" "Custom Password untuk ${proto^^} maksimal 64 karakter."
+        fi
+        uid="$custom_uid"
+    else
+        if [[ "$proto" == "shadowsocks" ]]; then
+            uid=$(gen_uuid | tr -d '-')
+            uid="${uid:0:16}"
+        else
+            uid=$(gen_uuid)
+        fi
+    fi
+
+    if [[ -n "$(uid_owner_of "$proto" "$uid")" ]]; then
+        die_err "$EXIT_ALREADY_EXISTS" "duplicate_uid" "UUID/Password sudah digunakan oleh akun ${proto} lain."
+    fi
+
+    if ! add_to_config "$proto" "$user" "$uid"; then
+        die_err "$EXIT_ERR" "config_write_failed" "Gagal menambahkan akun ${proto} '${user}' ke config Xray."
+    fi
+    atomic_write_bytes "$(ukey "$proto" "$user")" 0
+
+    tmp_db=$(mktemp "$(dirname "$DB_PATH")/.xray-db.XXXXXX") || {
+        remove_from_config "$proto" "$uid" "$user" || true
+        die_err "$EXIT_ERR" "db_write_failed" "Gagal membuat file sementara DB."
+    }
+    {
+        [[ -f "$DB_PATH" ]] && cat "$DB_PATH"
+        printf '%s|%s|%s|%s|%s|%s|ACTIVE|0\n' "$proto" "$user" "$uid" "$exp" "$limit_ip" "$quota_gb"
+    } > "$tmp_db"
+    if ! safe_write_file "$DB_PATH" "$tmp_db" 600; then
+        rm -f "$tmp_db"
+        remove_from_config "$proto" "$uid" "$user" || true
+        die_err "$EXIT_ERR" "db_write_failed" "Gagal menyimpan akun ${proto} '${user}' ke database."
+    fi
+    rm -f "$tmp_db"
+
+    restart_xray
+
+    if [[ "$unit" == "m" ]] && command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --on-active="${val}m" --unit="xray-trial-${proto}-${user}" \
+            /usr/local/bin/xray-mgr del "$proto" "$user" >/dev/null 2>&1 || true
+    fi
+    host=$(get_host)
+    exp_str=$(date -d "@${exp}" +"%Y-%m-%d %H:%M:%S")
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        emit_account_json "$proto" "$user" "$uid" "ACTIVE" "$exp" "$exp_str" "$limit_ip" "$quota_gb" 0 "$host"
+    else
+        dur_label=$([[ "$unit" == "m" ]] && echo "${val} Menit (TRIAL)" || echo "${val} Hari")
+        lip_lbl=$([[ "$limit_ip" -eq 0 ]] && echo "Unlimited" || echo "${limit_ip} IP")
+        q_lbl=$([[ "$quota_gb" -eq 0 ]] && echo "Unlimited" || echo "${quota_gb}GB")
+        print_account_block "$proto" "$user" "$uid" "$host" "$lip_lbl" "$q_lbl" "$dur_label" "$exp_str" "ACTIVE"
+    fi
+}
+cmd_add() { tunnel_with_lock xray _add_locked "$@"; }
+
+_del_acc_core() {
+    local proto="$1" user="$2" uid="" found=0 changed=0 tmp
+    valid_proto "$proto"
+    require_valid_user "$user"
+    uid=$(env DBU_P="$proto" DBU_U="$user" awk -F'|' '$1 == ENVIRON["DBU_P"] && $2 == ENVIRON["DBU_U"] {print $3; exit}' "$DB_PATH")
+    [[ -n "$uid" ]] && found=1
+    tmp=$(mktemp "$(dirname "$DB_PATH")/.xray-db.XXXXXX") || return 1
+    if env DBU_P="$proto" DBU_U="$user" awk -F'|' '!($1 == ENVIRON["DBU_P"] && $2 == ENVIRON["DBU_U"])' "$DB_PATH" > "$tmp"; then
+        if ! safe_write_file "$DB_PATH" "$tmp" 600 --allow-empty; then
+            rm -f "$tmp"
+            return 1
+        fi
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+    rm -f "$tmp"
+    rm -f "${USAGE_DIR}/$(ukey "$proto" "$user").bytes"
+    if remove_from_config "$proto" "$uid" "$user"; then changed=1; fi
+    sync_block_rule && changed=1 || true
+    [[ $changed -eq 1 ]] && restart_xray
+    [[ $found -eq 1 || $changed -eq 1 ]]
+}
+
+_del_locked() {
+    local proto="$1" user="$2"
+    if _del_acc_core "$proto" "$user"; then
+        if [[ "$JSON_OUT" -eq 1 ]]; then
+            jq -cn --arg proto "$proto" --arg username "$user" \
+                '{ok:true, type:"xray", action:"del", proto:$proto, username:$username}'
+        else
+            echo "[+] Akun ${proto} '${user}' berhasil dihapus."
+        fi
+    else
+        die_err "$EXIT_NOT_FOUND" "not_found" "Akun ${proto} '${user}' tidak ditemukan."
+    fi
+}
+cmd_del() { tunnel_with_lock xray _del_locked "$1" "$2"; }
+
+# lock <proto> <user> [STATUS] [lock_until_epoch]
+_lock_locked() {
+    local proto="$1" user="$2" st="${3:-LOCKED}" until_ts="${4:-0}" row uid
+    need_acc "$proto" "$user"
+    [[ "$st" =~ ^[A-Z0-9_]+$ ]] || die_err "$EXIT_VALIDATION" "invalid_status" "Status tidak valid: '${st}'"
+    [[ "$until_ts" =~ ^[0-9]+$ ]] && until_ts=$((10#$until_ts)) || until_ts=0
+    row=$(row_of "$proto" "$user"); IFS='|' read -r _ _ uid _ <<< "$row"
+    db_update "$proto" "$user" 7 "$st" 8 "$until_ts"
+    remove_from_config "$proto" "$uid" "$user" || true
+    sync_block_rule || true
+    restart_xray
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn --arg proto "$proto" --arg username "$user" --arg status "$st" --argjson lock_until "$until_ts" \
+            '{ok:true, type:"xray", action:"lock", proto:$proto, username:$username, status:$status, lock_until:$lock_until}'
+    elif [[ "$until_ts" -gt 0 ]]; then
+        echo "[+] Akun ${proto} '${user}' dikunci (${st}) sampai $(date -d "@${until_ts}" +"%Y-%m-%d %H:%M")."
+    else
+        echo "[+] Akun ${proto} '${user}' dikunci (${st})."
+    fi
+}
+cmd_lock() { tunnel_with_lock xray _lock_locked "$@"; }
+
+_unlock_locked() {
+    local proto="$1" user="$2" row uid
+    need_acc "$proto" "$user"
+    row=$(row_of "$proto" "$user"); IFS='|' read -r _ _ uid _ <<< "$row"
+    db_update "$proto" "$user" 7 ACTIVE 8 0
+    if ! add_to_config "$proto" "$user" "$uid"; then
+        die_err "$EXIT_ERR" "config_write_failed" "Gagal mengaktifkan kembali akun ${proto} '${user}' di config Xray."
+    fi
+    sync_block_rule || true
+    restart_xray
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn --arg proto "$proto" --arg username "$user" \
+            '{ok:true, type:"xray", action:"unlock", proto:$proto, username:$username, status:"ACTIVE", lock_until:0}'
+    else
+        echo "[+] Akun ${proto} '${user}' diaktifkan kembali (ACTIVE)."
+    fi
+}
+cmd_unlock() { tunnel_with_lock xray _unlock_locked "$1" "$2"; }
+
+# renew <proto> <user> <hari> [kuota_gb] [--extend]
+_renew_locked() {
+    local proto="$1" user="$2" days="$3"; shift 3
+    local q="" extend=0 arg
+    for arg in "$@"; do
+        if [[ "$arg" == "--extend" ]]; then
+            extend=1
+        elif [[ -z "$q" ]]; then
+            q="$arg"
+        else
+            die_err "$EXIT_VALIDATION" "invalid_args" "Argumen berlebih pada renew."
+        fi
+    done
+    valid_uint "$days" && [[ "$((10#$days))" -gt 0 ]] || die_err "$EXIT_VALIDATION" "invalid_days" "Masa aktif harus angka positif (hari)."
+    if [[ -n "$q" ]]; then
+        valid_uint "$q" || die_err "$EXIT_VALIDATION" "invalid_quota" "Kuota harus angka (GB, 0 = unlimited)."
+        q=$((10#$q))
+    fi
+    days=$((10#$days))
+    need_acc "$proto" "$user"
+
+    local row uid cur_exp cur_qgb now base_ts new_exp exp_date final_q
+    row=$(row_of "$proto" "$user")
+    IFS='|' read -r _ _ uid cur_exp _ cur_qgb _ _ <<< "$row"
+    [[ "${cur_qgb:-0}" =~ ^[0-9]+$ ]] && cur_qgb=$((10#$cur_qgb)) || cur_qgb=0
+    now=$(date +%s)
+    base_ts="$now"
+    if [[ "$extend" -eq 1 && "${cur_exp:-0}" =~ ^[0-9]+$ && "$cur_exp" -gt "$now" ]]; then
+        base_ts="$cur_exp"
+    fi
+    new_exp=$((base_ts + days * 86400))
+    exp_date=$(date -d "@${new_exp}" +"%Y-%m-%d %H:%M")
+
+    # Flush counter Xray SEBELUM mereset kuota user ke 0
+    _accounting_locked || true
+    atomic_write_bytes "$(ukey "$proto" "$user")" 0
+    if [[ -n "$q" ]]; then
+        db_update "$proto" "$user" 4 "$new_exp" 6 "$q" 7 ACTIVE 8 0
+        final_q="$q"
+    else
+        db_update "$proto" "$user" 4 "$new_exp" 7 ACTIVE 8 0
+        final_q="$cur_qgb"
+    fi
+    if ! add_to_config "$proto" "$user" "$uid"; then
+        die_err "$EXIT_ERR" "config_write_failed" "Gagal memperbarui config Xray untuk ${proto} '${user}'."
+    fi
+    sync_block_rule || true
+    restart_xray
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn \
+            --arg proto "$proto" \
+            --arg username "$user" \
+            --argjson exp_epoch "$new_exp" \
+            --arg exp_date "$exp_date" \
+            --argjson quota_gb "$final_q" \
+            '{ok:true, type:"xray", action:"renew", proto:$proto, username:$username, exp_epoch:$exp_epoch, exp_date:$exp_date, quota_gb:$quota_gb, status:"ACTIVE", used_bytes:0}'
+    else
+        echo "[+] Akun ${proto} '${user}' di-renew sampai ${exp_date}, kuota di-reset ke 0${q:+ (limit baru: $([[ "$q" -eq 0 ]] && echo Unlimited || echo "${q}GB"))}."
+    fi
+}
+cmd_renew() { tunnel_with_lock xray _renew_locked "$@"; }
+
+_edit_ip_locked() {
+    local proto="$1" user="$2" n="$3"
+    valid_uint "$n" || die_err "$EXIT_VALIDATION" "invalid_limit_ip" "Limit IP harus angka (0 = unlimited)."
+    n=$((10#$n))
+    need_acc "$proto" "$user"
+    db_update "$proto" "$user" 5 "$n"
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn --arg proto "$proto" --arg username "$user" --argjson limit_ip "$n" \
+            '{ok:true, type:"xray", action:"edit-ip", proto:$proto, username:$username, limit_ip:$limit_ip}'
+    else
+        echo "[+] Limit IP ${proto} '${user}' => $([[ "$n" -eq 0 ]] && echo Unlimited || echo "${n} IP")."
+    fi
+}
+cmd_edit_ip() { tunnel_with_lock xray _edit_ip_locked "$1" "$2" "$3"; }
+
+# edit-quota <proto> <user> <N | +N> — tidak me-reset pemakaian
+_edit_quota_locked() {
+    local proto="$1" user="$2" val="$3" row cur new used_b
+    need_acc "$proto" "$user"
+    row=$(row_of "$proto" "$user"); IFS='|' read -r _ _ _ _ _ cur _ <<< "$row"
+    [[ "${cur:-0}" =~ ^[0-9]+$ ]] && cur=$((10#$cur)) || cur=0
+    if [[ "$val" =~ ^\+[0-9]+$ ]]; then
+        new=$((cur + 10#${val#+}))
+    elif [[ "$val" =~ ^[0-9]+$ ]]; then
+        new=$((10#$val))
+    else
+        die_err "$EXIT_VALIDATION" "invalid_quota" "Format: angka (limit baru) atau +angka (tambah GB). 0 = unlimited."
+    fi
+    db_update "$proto" "$user" 6 "$new"
+    _apply_block_locked
+    used_b=$(get_bytes "$(ukey "$proto" "$user")")
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        jq -cn --arg proto "$proto" --arg username "$user" --argjson quota_gb "$new" --argjson used_bytes "$used_b" \
+            '{ok:true, type:"xray", action:"edit-quota", proto:$proto, username:$username, quota_gb:$quota_gb, used_bytes:$used_bytes}'
+    else
+        echo "[+] Limit kuota ${proto} '${user}': ${cur}GB => $([[ "$new" -eq 0 ]] && echo Unlimited || echo "${new}GB") (pemakaian: $(fmt_used "$used_b"))."
+    fi
+}
+cmd_edit_quota() { tunnel_with_lock xray _edit_quota_locked "$1" "$2" "$3"; }
+
+cmd_list() {
+    local filter="${1:-}"
+    [[ -n "$filter" ]] && valid_proto "$filter"
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        cmd_accounting
+        declare -A LC=()
+        local e c
+        while read -r e c; do [[ -n "$e" && "$c" =~ ^[0-9]+$ ]] && LC["$e"]="$c"; done < <(cmd_login_counts)
+        local now; now=$(date +%s)
+        local proto user _uid exp lip qgb st lu used eff_st exp_date
+        while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+            [[ -z "$proto" || -z "$user" ]] && continue
+            [[ -n "$filter" && "$proto" != "$filter" ]] && continue
+            [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+            [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+            [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+            [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+            used=$(get_bytes "$(ukey "$proto" "$user")")
+            eff_st="${st:-ACTIVE}"
+            [[ "$exp" -le "$now" ]] && eff_st="EXPIRED"
+            [[ "$eff_st" == "ACTIVE" ]] && quota_is_full "$used" "$qgb" && eff_st="QUOTA_FULL"
+            exp_date=$(date -d "@${exp}" +"%Y-%m-%d %H:%M" 2>/dev/null || echo "-")
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$proto" "$user" "$eff_st" "$exp" "$exp_date" "$lip" "$qgb" "$used" "${LC[${proto}_${user}]:-0}" "$lu"
+        done < "$DB_PATH" | emit_users_json
+        return 0
+    fi
+    [[ ! -s "$DB_PATH" ]] && { echo "Belum ada akun Xray terdaftar."; return 0; }
+    cmd_accounting
+    local now; now=$(date +%s)
+    printf "%-10s %-13s %-9s %-16s %-12s %s\n" "PROTO" "USER" "LIMIT IP" "KUOTA" "STATUS" "EXPIRED"
+    printf -- "---------------------------------------------------------------------------------\n"
+    local proto user _uid exp lip qgb st lu used ip_s q_s
+    while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        [[ -n "$filter" && "$proto" != "$filter" ]] && continue
+        [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+        [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+        [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+        st="${st:-ACTIVE}"
+        used=$(get_bytes "$(ukey "$proto" "$user")")
+        ip_s=$([[ "$lip" -eq 0 ]] && echo "Unl" || echo "${lip} IP")
+        q_s=$([[ "$qgb" -eq 0 ]] && echo "$(fmt_used "$used")/Unl" || echo "$(fmt_used "$used")/${qgb}GB")
+        [[ "$exp" -le "$now" ]] && st="EXPIRED"
+        [[ "$st" == "ACTIVE" ]] && quota_is_full "$used" "$qgb" && st="QUOTA_FULL"
+        printf "%-10s %-13s %-9s %-16s %-12s %s\n" "$proto" "${user:0:12}" "$ip_s" "$q_s" "$st" "$(date -d "@${exp}" +"%Y-%m-%d %H:%M")"
+    done < "$DB_PATH"
+}
+
+cmd_list_locked() {
+    local now found=0 proto user _uid exp lip qgb st lu rem purge_at used exp_date
+    now=$(date +%s)
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+            [[ -z "$proto" || -z "$user" ]] && continue
+            [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+            st="${st:-ACTIVE}"
+            case "$st" in ACTIVE) continue ;; esac
+            [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+            [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+            [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+            used=$(get_bytes "$(ukey "$proto" "$user")")
+            exp_date=$(date -d "@${exp}" +"%Y-%m-%d %H:%M" 2>/dev/null || echo "-")
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$proto" "$user" "$st" "$exp" "$exp_date" "$lip" "$qgb" "$used" 0 "$lu"
+        done < "$DB_PATH" | emit_users_json
+        return 0
+    fi
+    printf "%-10s %-14s %-12s %s\n" "PROTO" "USER" "STATUS" "KETERANGAN"
+    printf -- "-----------------------------------------------------------\n"
+    while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+        st="${st:-ACTIVE}"
+        case "$st" in ACTIVE) continue ;; esac
+        [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+        rem="manual (menunggu unlock)"
+        if [[ "$st" == "LOCKED_IP" && "$lu" -gt 0 ]]; then
+            rem="auto-buka $(fmt_remaining $((lu - now))) lagi"
+        elif [[ "$st" == "EXPIRED" ]]; then
+            purge_at=$((exp + EXPIRED_PURGE_DAYS * 86400))
+            if [[ "$EXPIRED_PURGE_DAYS" -eq 0 || "$purge_at" -le "$now" ]]; then rem="segera dihapus permanen"
+            else rem="auto-hapus $(fmt_remaining $((purge_at - now))) lagi"; fi
+        fi
+        printf "%-10s %-14s %-12s %s\n" "$proto" "${user:0:13}" "$st" "$rem"
+        found=1
+    done < "$DB_PATH"
+    [[ $found -eq 0 ]] && echo "Tidak ada akun yang sedang dikunci."
+    return 0
+}
+
+cmd_expired() {
+    local purge="${1:-}" now found=0 proto user _uid exp lip qgb st lu purge_at rem used exp_date
+    now=$(date +%s)
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        local rows=""
+        local -a to_purge=()
+        while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+            [[ -z "$proto" || -z "$user" ]] && continue
+            [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+            if [[ "$exp" -le "$now" ]]; then
+                [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+                [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+                [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+                used=$(get_bytes "$(ukey "$proto" "$user")")
+                exp_date=$(date -d "@${exp}" +"%Y-%m-%d %H:%M" 2>/dev/null || echo "-")
+                rows+="${proto}"$'\t'"${user}"$'\t'"${st:-EXPIRED}"$'\t'"${exp}"$'\t'"${exp_date}"$'\t'"${lip}"$'\t'"${qgb}"$'\t'"${used}"$'\t'"0"$'\t'"${lu}"$'\n'
+                to_purge+=( "${proto}|${user}" )
+            fi
+        done < "$DB_PATH"
+        if [[ "$purge" == "purge" && ${#to_purge[@]} -gt 0 ]]; then
+            local pair
+            for pair in "${to_purge[@]}"; do
+                tunnel_with_lock xray _del_acc_core "${pair%%|*}" "${pair#*|}" || true
+            done
+        fi
+        printf '%s' "$rows" | emit_users_json
+        return 0
+    fi
+    printf "%-10s %-14s %-11s %-18s %s\n" "PROTO" "USER" "STATUS" "EXPIRED AT" "AUTO-HAPUS"
+    printf -- "--------------------------------------------------------------------------\n"
+    while IFS='|' read -r proto user _uid exp _l _q st _lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+        if [[ "$exp" -le "$now" ]]; then
+            purge_at=$((exp + EXPIRED_PURGE_DAYS * 86400))
+            if [[ "$user" == trial-* || "$EXPIRED_PURGE_DAYS" -eq 0 || "$purge_at" -le "$now" ]]; then rem="segera"
+            else rem="$(fmt_remaining $((purge_at - now))) lagi"; fi
+            printf "%-10s %-14s %-11s %-18s %s\n" "$proto" "${user:0:13}" "${st:-EXPIRED}" "$(date -d "@${exp}" +"%Y-%m-%d %H:%M")" "$rem"
+            found=1
+        fi
+    done < "$DB_PATH"
+    [[ $found -eq 0 ]] && { echo "Tidak ada akun Xray expired."; return 0; }
+    if [[ "$purge" == "purge" ]]; then
+        while IFS='|' read -r proto user _uid exp _rest; do
+            [[ -z "$proto" || -z "$user" ]] && continue
+            [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+            if [[ "$exp" -le "$now" ]]; then
+                cmd_del "$proto" "$user" || true
+            fi
+        done < <(cat "$DB_PATH")
+    fi
+}
+
+cmd_protos() {
+    require_valid_user "$1"
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        env DBU_U="$1" awk -F'|' '$2 == ENVIRON["DBU_U"] {print $1}' "$DB_PATH" \
+            | jq -R -s -c --arg username "$1" 'split("\n") | map(select(length > 0)) | {ok:true, type:"xray", username:$username, protos:.}'
+        return 0
+    fi
+    env DBU_U="$1" awk -F'|' '$2 == ENVIRON["DBU_U"] {print $1}' "$DB_PATH"
+}
+
+cmd_details() {
+    local proto="$1" user="$2" row uid exp lip qgb st lu host used_b used ip_s q_s st_lbl exp_str
+    need_acc "$proto" "$user"
+    cmd_accounting
+    row=$(row_of "$proto" "$user")
+    IFS='|' read -r _ _ uid exp lip qgb st lu <<< "$row"
+    [[ "${exp:-0}" =~ ^[0-9]+$ ]] || exp=0
+    [[ "${lip:-0}" =~ ^[0-9]+$ ]] && lip=$((10#$lip)) || lip=0
+    [[ "${qgb:-0}" =~ ^[0-9]+$ ]] && qgb=$((10#$qgb)) || qgb=0
+    [[ "${lu:-0}" =~ ^[0-9]+$ ]] && lu=$((10#$lu)) || lu=0
+    st="${st:-ACTIVE}"
+    host=$(get_host)
+    used_b=$(get_bytes "$(ukey "$proto" "$user")")
+    exp_str=$(date -d "@${exp}" +"%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "-")
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+        emit_account_json "$proto" "$user" "$uid" "$st" "$exp" "$exp_str" "$lip" "$qgb" "$used_b" "$host"
+        return 0
+    fi
+    used=$(fmt_used "$used_b")
+    ip_s=$([[ "$lip" -eq 0 ]] && echo "Unlimited" || echo "${lip} IP")
+    q_s=$([[ "$qgb" -eq 0 ]] && echo "${used} / Unl" || echo "${used} / ${qgb}GB")
+    st_lbl="$st"
+    if [[ "$st" == "LOCKED_IP" && "$lu" -gt 0 ]]; then
+        st_lbl="LOCKED_IP (buka dalam $(fmt_remaining $((lu - $(date +%s)))))"
+    fi
+    print_account_block "$proto" "$user" "$uid" "$host" "$ip_s" "$q_s" "-" "$exp_str" "$st_lbl"
+}
+
+_cleanup_locked() {
+    [[ ! -s "$DB_PATH" ]] && return 0
+    local now purge_secs tmp_db changed=0 write_ok=1 proto user uid exp lip qgb st lu
+    now=$(date +%s); purge_secs=$((EXPIRED_PURGE_DAYS * 86400))
+    tmp_db=$(mktemp "$(dirname "$DB_PATH")/.xray-db.XXXXXX") || return 1
+    while IFS='|' read -r proto user uid exp lip qgb st lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        if [[ ! "${exp:-}" =~ ^[0-9]+$ ]]; then
+            printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$proto" "$user" "$uid" "${exp:-0}" "${lip:-0}" "${qgb:-0}" "${st:-ACTIVE}" "${lu:-0}" >> "$tmp_db" || write_ok=0
+            continue
+        fi
+        st="${st:-ACTIVE}"
+        [[ "${lu:-0}" =~ ^[0-9]+$ ]] || lu=0
+        if [[ "$exp" -le "$now" ]]; then
+            if [[ "$user" == trial-* || "$EXPIRED_PURGE_DAYS" -eq 0 || $((exp + purge_secs)) -le "$now" ]]; then
+                if remove_from_config "$proto" "$uid" "$user"; then changed=1; fi
+                rm -f "${USAGE_DIR}/$(ukey "$proto" "$user").bytes"
+                echo "XRAY EXPIRED dihapus permanen (tenggang ${EXPIRED_PURGE_DAYS}h): ${proto}_${user}"
+            else
+                if [[ "$st" != "EXPIRED" ]]; then
+                    if remove_from_config "$proto" "$uid" "$user"; then changed=1; fi
+                    echo "XRAY EXPIRED locked (auto-hapus ${EXPIRED_PURGE_DAYS} hari lagi): ${proto}_${user}"
+                fi
+                printf '%s|%s|%s|%s|%s|%s|EXPIRED|0\n' "$proto" "$user" "$uid" "$exp" "${lip:-0}" "${qgb:-0}" >> "$tmp_db" || write_ok=0
+            fi
+        else
+            printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$proto" "$user" "$uid" "$exp" "${lip:-0}" "${qgb:-0}" "$st" "$lu" >> "$tmp_db" || write_ok=0
+        fi
+    done < "$DB_PATH"
+    if [[ "$write_ok" -eq 1 && -f "$tmp_db" ]]; then
+        safe_write_file "$DB_PATH" "$tmp_db" 600 --allow-empty || true
+    fi
+    rm -f "$tmp_db"
+    [[ $changed -eq 1 ]] && restart_xray || true
+}
+cmd_cleanup() { tunnel_with_lock xray _cleanup_locked; }
+
+cmd_debug() {
+    echo "== xray user"; echo "$(xray_service_ug)"
+    echo "== config log"; jq -c '.log' "$CONFIG_PATH" 2>&1 || true
+    echo "== config counts"; grep -c '"access"' "$CONFIG_PATH" 2>&1 || true; grep -c '"blocked"' "$CONFIG_PATH" 2>&1 || true; grep -c '"trustedXForwardedFor"' "$CONFIG_PATH" 2>&1 || true
+    echo "== access log"; ls -ld "$(dirname "$XRAY_ACCESS_LOG")" "$XRAY_ACCESS_LOG" 2>&1 || true; tail -n 4 "$XRAY_ACCESS_LOG" 2>&1 | cut -c1-160 || true
+    echo "== stats (tanpa reset)"; xray api statsquery --server=127.0.0.1:10085 -pattern "user>>>" 2>&1 | head -c 700 || true; echo
+    echo "== login-counts"; cmd_login_counts
+    echo "== usage files"; ls -l "$USAGE_DIR" 2>&1 | grep xray_ | head -8 || true
+}
+
+case "${1:-}" in
+    debug)         cmd_debug ;;
+    add)           [[ $# -lt 5 || $# -gt 8 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] add <proto> <user> <val> <d|m> [limit_ip] [quota_gb] [custom_uuid]"
+                   cmd_add "$2" "$3" "$4" "$5" "${6:-0}" "${7:-0}" "${8:-}" ;;
+    del)           [[ $# -ne 3 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] del <proto> <user>"
+                   cmd_del "$2" "$3" ;;
+    lock)          [[ $# -lt 3 || $# -gt 5 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] lock <proto> <user> [status] [lock_until]"
+                   cmd_lock "$2" "$3" "${4:-LOCKED}" "${5:-0}" ;;
+    unlock)        [[ $# -ne 3 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] unlock <proto> <user>"
+                   cmd_unlock "$2" "$3" ;;
+    renew)         [[ $# -lt 4 || $# -gt 6 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] renew <proto> <user> <hari> [kuota_gb] [--extend]"
+                   shift; cmd_renew "$@" ;;
+    edit-ip)       [[ $# -ne 4 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] edit-ip <proto> <user> <limit_ip>"
+                   cmd_edit_ip "$2" "$3" "$4" ;;
+    edit-quota)    [[ $# -ne 4 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] edit-quota <proto> <user> <gb|+gb>"
+                   cmd_edit_quota "$2" "$3" "$4" ;;
+    check-users)   cmd_check_users ;;
+    list)          cmd_list "${2:-}" ;;
+    list-locked)   cmd_list_locked ;;
+    expired)       cmd_expired "${2:-}" ;;
+    protos)        [[ $# -ne 2 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] protos <user>"
+                   cmd_protos "$2" ;;
+    details)       [[ $# -ne 3 ]] && die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] details <proto> <user>"
+                   cmd_details "$2" "$3" ;;
+    cleanup)       cmd_cleanup ;;
+    accounting)    cmd_accounting ;;
+    login-counts)  cmd_login_counts ;;
+    trim-log)      trim_access_log ;;
+    sync-block)    apply_block ;;
+    ensure-config) cmd_ensure_config ;;
+    *)             die_err "$EXIT_VALIDATION" "usage" "Usage: xray-mgr [--json] <add|del|lock|unlock|renew|edit-ip|edit-quota|check-users|list|list-locked|expired|protos|details|cleanup|accounting|login-counts|trim-log|sync-block|ensure-config|debug> ..." ;;
+esac
