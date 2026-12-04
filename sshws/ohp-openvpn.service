@@ -1,0 +1,17 @@
+[Unit]
+Description=OHP Server for OpenVPN TCP (port 8383 -> 127.0.0.1:1194)
+After=network.target openvpn@tcp.service
+
+[Service]
+User=nobody
+Group=nogroup
+LimitNOFILE=65536
+TasksMax=512
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+ExecStart=/usr/bin/socat TCP-LISTEN:8383,reuseaddr,fork,max-children=256 EXEC:"/usr/local/bin/ohp-handler 127.0.0.1 1194"
+Restart=always
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target
