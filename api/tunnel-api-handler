@@ -1,0 +1,1952 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# shellcheck disable=SC1090
+source "${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+
+# Server-controlled configuration paths; never read from HTTP input.
+TUNNEL_CONF_DIR="${TUNNEL_CONF_DIR:-/etc/tunnel}"
+TUNNEL_XRAY_DIR="${TUNNEL_XRAY_DIR:-/usr/local/etc/xray}"
+API_ENV_FILE="${TUNNEL_API_ENV:-${TUNNEL_CONF_DIR}/api.env}"
+SSH_MGR_BIN="${SSH_MGR_BIN:-/usr/local/bin/ssh-mgr}"
+XRAY_MGR_BIN="${XRAY_MGR_BIN:-/usr/local/bin/xray-mgr}"
+VPS_MGR_BIN="${VPS_MGR_BIN:-/usr/local/bin/vps-mgr}"
+API_LOG_FILE="${TUNNEL_API_LOG:-/var/log/tunnel-api.log}"
+NGINX_CONF_FILE="${NGINX_CONF:-/etc/nginx/sites-available/tunneling}"
+VERSI_FILE="${TUNNEL_VERSI_FILE:-${TUNNEL_CONF_DIR}/versi}"
+SSH_DB_PATH="${SSH_DB_PATH:-${TUNNEL_CONF_DIR}/ssh-accounts.db}"
+XRAY_DB_PATH="${XRAY_DB_PATH:-${TUNNEL_XRAY_DIR}/accounts.db}"
+
+API_ENV_ALLOWED_KEYS='^(API_KEY|API_PORT|API_ALLOW_IPS|API_CORS_ORIGINS|API_ENABLED|API_MAX_CHILDREN)$'
+
+# Reset API auth settings so secrets must originate strictly from api.env.
+API_KEY=""
+API_ALLOW_IPS=""
+unset API_CORS_ORIGINS
+if [[ -f "$API_ENV_FILE" ]]; then
+    safe_load_conf "$API_ENV_FILE" "$API_ENV_ALLOWED_KEYS" || true
+fi
+
+METHOD="-"
+RAW_TARGET=""
+REQ_PATH="-"
+REQ_QUERY=""
+HTTP_VER=""
+REQ_BODY=""
+HDR_AUTH=""
+HDR_API_KEY=""
+HDR_CONTENT_LENGTH=""
+HDR_CONTENT_TYPE=""
+HDR_ORIGIN=""
+HDR_X_REAL_IP=""
+HDR_X_FORWARDED_FOR=""
+CLIENT_IP="127.0.0.1"
+
+# Probe whether LC_ALL=C makes Bash string length and read -N byte-exact (true on glibc, false on Android Bionic).
+_BASH_C_BYTE_LEN=0
+_probe_lc="${LC_ALL-}"
+LC_ALL=C
+_probe_bytes=$'\xc3\xa4'
+(( ${#_probe_bytes} == 2 )) && _BASH_C_BYTE_LEN=1
+if [[ -n "$_probe_lc" ]]; then LC_ALL="$_probe_lc"; else unset LC_ALL; fi
+unset _probe_lc _probe_bytes
+
+byte_len() {
+    local __bl_s="$1" __bl_out="$2"
+    if (( _BASH_C_BYTE_LEN == 1 )); then
+        local __bl_old_lc="${LC_ALL-}"
+        LC_ALL=C
+        printf -v "$__bl_out" '%d' "${#__bl_s}"
+        if [[ -n "$__bl_old_lc" ]]; then LC_ALL="$__bl_old_lc"; else unset LC_ALL; fi
+    else
+        local __bl_n
+        __bl_n=$(printf '%s' "$__bl_s" | wc -c | tr -d '[:space:]')
+        printf -v "$__bl_out" '%s' "$__bl_n"
+    fi
+}
+
+trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+sanitize_log_token() {
+    local s="${1:--}" max="${2:-200}" out=""
+    local _old_lc="${LC_ALL-}"
+    LC_ALL=C
+    out=$(printf '%s' "$s" | tr -cd '!-~')
+    if [[ -n "$_old_lc" ]]; then LC_ALL="$_old_lc"; else unset LC_ALL; fi
+    [[ -z "$out" ]] && out="-"
+    printf '%s' "${out:0:$max}"
+}
+
+audit_log() {
+    local status="$1" ts ip_tok m_tok p_tok dir
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "1970-01-01T00:00:00Z")
+    ip_tok=$(sanitize_log_token "$CLIENT_IP" 64)
+    m_tok=$(sanitize_log_token "$METHOD" 16)
+    p_tok=$(sanitize_log_token "$REQ_PATH" 200)
+    dir=$(dirname "$API_LOG_FILE")
+    [[ -d "$dir" ]] || mkdir -p "$dir" 2>/dev/null || true
+    if [[ ! -e "$API_LOG_FILE" ]]; then
+        ( umask 027; : >> "$API_LOG_FILE" ) 2>/dev/null || true
+        chmod 640 "$API_LOG_FILE" 2>/dev/null || true
+    fi
+    printf '[%s] ip=%s method=%s path=%s status=%s\n' \
+        "$ts" "$ip_tok" "$m_tok" "$p_tok" "$status" >> "$API_LOG_FILE" 2>/dev/null || true
+}
+
+reason_phrase() {
+    case "$1" in
+        200) echo "OK" ;;
+        201) echo "Created" ;;
+        204) echo "No Content" ;;
+        400) echo "Bad Request" ;;
+        401) echo "Unauthorized" ;;
+        403) echo "Forbidden" ;;
+        404) echo "Not Found" ;;
+        405) echo "Method Not Allowed" ;;
+        413) echo "Payload Too Large" ;;
+        415) echo "Unsupported Media Type" ;;
+        500) echo "Internal Server Error" ;;
+        503) echo "Service Unavailable" ;;
+        *)   echo "Error" ;;
+    esac
+}
+
+resolve_cors_headers() {
+    local origins allow_origin="" vary="" entry
+    origins=$(trim_ws "${API_CORS_ORIGINS-*}")
+    if [[ -z "$origins" || "${origins,,}" == "none" ]]; then
+        allow_origin=""
+        vary=""
+    elif [[ "$origins" == "*" ]]; then
+        allow_origin="*"
+    else
+        vary="Origin"
+        if [[ -n "$HDR_ORIGIN" && "$HDR_ORIGIN" != *$'\r'* && "$HDR_ORIGIN" != *$'\n'* ]]; then
+            local IFS=','
+            local -a list=()
+            read -r -a list <<< "$origins"
+            for entry in "${list[@]}"; do
+                entry=$(trim_ws "$entry")
+                if [[ -n "$entry" && "$entry" == "$HDR_ORIGIN" ]]; then
+                    allow_origin="$HDR_ORIGIN"
+                    break
+                fi
+            done
+        fi
+    fi
+    CORS_ALLOW_ORIGIN="$allow_origin"
+    CORS_VARY="$vary"
+}
+
+send_response() {
+    local status="$1" body="${2:-}" reason blen
+    reason=$(reason_phrase "$status")
+    resolve_cors_headers
+
+    printf 'HTTP/1.1 %s %s\r\n' "$status" "$reason"
+    if [[ -n "$CORS_ALLOW_ORIGIN" ]]; then
+        printf 'Access-Control-Allow-Origin: %s\r\n' "$CORS_ALLOW_ORIGIN"
+    fi
+    if [[ -n "$CORS_VARY" ]]; then
+        printf 'Vary: %s\r\n' "$CORS_VARY"
+    fi
+    printf 'Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n'
+    printf 'Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key\r\n'
+    printf 'Access-Control-Max-Age: 86400\r\n'
+    printf 'X-Content-Type-Options: nosniff\r\n'
+    printf 'Cache-Control: no-store\r\n'
+    printf 'Connection: close\r\n'
+    if [[ "$status" == "204" ]]; then
+        printf '\r\n'
+    else
+        byte_len "$body" blen
+        printf 'Content-Type: application/json; charset=utf-8\r\n'
+        printf 'Content-Length: %s\r\n' "$blen"
+        printf '\r\n'
+        printf '%s' "$body"
+    fi
+    audit_log "$status"
+}
+
+send_error() {
+    local status="$1" err="$2" msg="$3" e_esc m_esc
+    e_esc=$(json_escape "$err")
+    m_esc=$(json_escape "$msg")
+    send_response "$status" "{\"ok\":false,\"error\":\"${e_esc}\",\"message\":\"${m_esc}\"}"
+}
+
+_sha256_hex() {
+    local s="$1" out=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(printf '%s' "$s" | sha256sum 2>/dev/null | awk '{print $1}')
+    elif command -v openssl >/dev/null 2>&1; then
+        out=$(printf '%s' "$s" | openssl dgst -sha256 2>/dev/null | awk '{print $NF}')
+    fi
+    printf '%s' "$out"
+}
+
+# Compare fixed-length SHA-256 digests across every byte without early return.
+const_time_eq() {
+    local a="$1" b="$2" ha hb
+    ha=$(_sha256_hex "$a")
+    hb=$(_sha256_hex "$b")
+    if [[ ${#ha} -eq 64 && ${#hb} -eq 64 ]]; then
+        a="$ha"
+        b="$hb"
+    fi
+    local _old_lc="${LC_ALL-}"
+    LC_ALL=C
+    local la=${#a} lb=${#b} max i ca cb va vb diff
+    diff=$(( la ^ lb ))
+    max=$la
+    (( lb > max )) && max=$lb
+    for (( i = 0; i < max; i++ )); do
+        ca="${a:i:1}"
+        cb="${b:i:1}"
+        va=0
+        vb=0
+        [[ -n "$ca" ]] && printf -v va '%d' "'$ca"
+        [[ -n "$cb" ]] && printf -v vb '%d' "'$cb"
+        diff=$(( diff | (va ^ vb) ))
+    done
+    if [[ -n "$_old_lc" ]]; then LC_ALL="$_old_lc"; else unset LC_ALL; fi
+    (( diff == 0 ))
+}
+
+gen_hex() {
+    local n="$1" h=""
+    if command -v openssl >/dev/null 2>&1; then
+        h=$(openssl rand -hex "$n" 2>/dev/null || true)
+    fi
+    if [[ ${#h} -ne $((n * 2)) && -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+        h=$(od -An -tx1 -N "$n" /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    fi
+    if [[ ${#h} -ne $((n * 2)) ]]; then
+        h=""
+        while (( ${#h} < n * 2 )); do
+            h+=$(printf '%04x' "$RANDOM")
+        done
+        h="${h:0:$((n * 2))}"
+    fi
+    printf '%s' "$h"
+}
+
+check_ip_allowlist() {
+    local allow entry
+    allow=$(trim_ws "${API_ALLOW_IPS:-}")
+    [[ -z "$allow" ]] && return 0
+    local IFS=','
+    local -a ips=()
+    read -r -a ips <<< "$allow"
+    for entry in "${ips[@]}"; do
+        entry=$(trim_ws "$entry")
+        if [[ -n "$entry" && "$entry" == "$CLIENT_IP" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+require_jq() {
+    if ! command -v jq >/dev/null 2>&1; then
+        send_error 500 "internal_error" "jq is required on server"
+        exit 0
+    fi
+}
+
+require_json_object() {
+    local allow_empty="${1:-0}"
+    require_jq
+    if [[ -z "$REQ_BODY" ]]; then
+        if [[ "$allow_empty" -eq 1 ]]; then
+            REQ_BODY="{}"
+            return 0
+        fi
+        send_error 400 "invalid_json" "JSON object body is required"
+        exit 0
+    fi
+    if ! jq -e 'type == "object"' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        send_error 400 "invalid_json" "Request body must be a valid JSON object"
+        exit 0
+    fi
+}
+
+json_has_field() {
+    local key="$1"
+    jq -e --arg k "$key" 'has($k) and (.[$k] != null)' >/dev/null 2>&1 <<< "$REQ_BODY"
+}
+
+json_read_str() {
+    local __jrs_key="$1" __jrs_out="$2" __jrs_val
+    if ! jq -e --arg k "$__jrs_key" '(.[$k] | type) == "string"' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        return 1
+    fi
+    if jq -e --arg k "$__jrs_key" '(.[$k] | test("[\\r\\n]"))' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        return 1
+    fi
+    __jrs_val=$(jq -r --arg k "$__jrs_key" '.[$k]' <<< "$REQ_BODY") || return 1
+    printf -v "$__jrs_out" '%s' "$__jrs_val"
+    return 0
+}
+
+json_read_scalar() {
+    local __jrsc_key="$1" __jrsc_out="$2" __jrsc_val
+    if ! jq -e --arg k "$__jrsc_key" '(.[$k] | type) == "string" or (.[$k] | type) == "number"' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        return 1
+    fi
+    if jq -e --arg k "$__jrsc_key" '((.[$k] | tostring) | test("[\\r\\n]"))' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        return 1
+    fi
+    __jrsc_val=$(jq -r --arg k "$__jrsc_key" '.[$k] | tostring' <<< "$REQ_BODY") || return 1
+    printf -v "$__jrsc_out" '%s' "$__jrsc_val"
+    return 0
+}
+
+json_read_bool() {
+    local __jrb_key="$1" __jrb_out="$2" __jrb_val
+    if ! jq -e --arg k "$__jrb_key" '(.[$k] | type) == "boolean"' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        return 1
+    fi
+    __jrb_val=$(jq -r --arg k "$__jrb_key" '.[$k] | tostring' <<< "$REQ_BODY") || return 1
+    printf -v "$__jrb_out" '%s' "$__jrb_val"
+    return 0
+}
+
+map_mgr_status() {
+    local rc="$1" ok_status="$2"
+    case "$rc" in
+        0) echo "$ok_status" ;;
+        2) echo "400" ;;
+        3) echo "404" ;;
+        4) echo "409" ;;
+        *) echo "500" ;;
+    esac
+}
+
+run_mgr() {
+    local ok_status="$1"; shift
+    local bin="$1" out rc http_status
+    if [[ ! -x "$bin" ]]; then
+        send_error 500 "backend_unavailable" "Tunnel manager binary is not executable"
+        exit 0
+    fi
+    out=$("$@" 2>/dev/null)
+    rc=$?
+    http_status=$(map_mgr_status "$rc" "$ok_status")
+    if [[ -n "$out" ]] && command -v jq >/dev/null 2>&1 && jq -e . >/dev/null 2>&1 <<< "$out"; then
+        send_response "$http_status" "$out"
+    else
+        if [[ "$http_status" == "$ok_status" ]]; then
+            send_error 500 "backend_error" "Unexpected empty or non-JSON response from manager"
+        else
+            send_error "$http_status" "backend_error" "Manager command failed"
+        fi
+    fi
+    exit 0
+}
+
+read_version() {
+    local ver=""
+    if [[ -r "$VERSI_FILE" ]]; then
+        ver=$(head -n1 "$VERSI_FILE" 2>/dev/null | tr -d '\r\n[:space:]' || true)
+    fi
+    [[ -n "$ver" ]] || ver="1.0.0"
+    printf '%s' "$ver"
+}
+
+get_local_ip() {
+    local ip=""
+    if [[ -n "${TUNNEL_PUBLIC_IP:-}" ]] && valid_ipv4 "$TUNNEL_PUBLIC_IP"; then
+        printf '%s' "$TUNNEL_PUBLIC_IP"
+        return 0
+    fi
+    local ip_file
+    for ip_file in "${TUNNEL_CONF_DIR}/server-ip" "${TUNNEL_CONF_DIR}/ip"; do
+        if [[ -r "$ip_file" ]]; then
+            ip=$(head -n1 "$ip_file" 2>/dev/null | tr -d '\r\n[:space:]' || true)
+            if valid_ipv4 "$ip"; then
+                printf '%s' "$ip"
+                return 0
+            fi
+        fi
+    done
+    if command -v ip >/dev/null 2>&1; then
+        ip=$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)
+        if valid_ipv4 "$ip"; then
+            printf '%s' "$ip"
+            return 0
+        fi
+    fi
+    printf '%s' "127.0.0.1"
+}
+
+get_server_domain() {
+    local domain=""
+    if [[ -r "$NGINX_CONF_FILE" ]]; then
+        domain=$(awk '/^[[:space:]]*server_name[[:space:]]+/{
+            for (i=2; i<=NF; i++) {
+                gsub(/;$/, "", $i)
+                if ($i != "" && $i != "_" && $i != "yourdomain.com" && $i != "__DOMAIN__") { print $i; exit }
+            }
+        }' "$NGINX_CONF_FILE" 2>/dev/null || true)
+    fi
+    if [[ -n "$domain" ]]; then
+        printf '%s' "$domain"
+    else
+        get_local_ip
+    fi
+}
+
+get_svc_status() {
+    local svc="$1" st=""
+    if ! command -v systemctl >/dev/null 2>&1; then
+        printf '%s' "unknown"
+        return 0
+    fi
+    st=$(systemctl is-active "$svc" 2>/dev/null | head -n1 | tr -d '\r\n' || true)
+    if [[ "$svc" == "ssh" && "$st" != "active" ]]; then
+        local alt=""
+        alt=$(systemctl is-active sshd 2>/dev/null | head -n1 | tr -d '\r\n' || true)
+        [[ "$alt" == "active" ]] && st="active"
+    fi
+    [[ -n "$st" ]] || st="inactive"
+    printf '%s' "$st"
+}
+
+handle_server_info() {
+    require_jq
+    local ver domain ip
+    ver=$(read_version)
+    ip=$(get_local_ip)
+    domain=$(get_server_domain)
+
+    local s_ssh s_ssh_ws s_ovpn_ws s_ohp_ssh s_ohp_ovpn s_nginx s_haproxy
+    local s_xray s_ovpn_srv s_ovpn_tcp s_badvpn s_slowdns s_udp s_api
+    s_ssh=$(get_svc_status ssh)
+    s_ssh_ws=$(get_svc_status ssh-ws)
+    s_ovpn_ws=$(get_svc_status ovpn-ws)
+    s_ohp_ssh=$(get_svc_status ohp-ssh)
+    s_ohp_ovpn=$(get_svc_status ohp-openvpn)
+    s_nginx=$(get_svc_status nginx)
+    s_haproxy=$(get_svc_status haproxy)
+    s_xray=$(get_svc_status xray)
+    s_ovpn_srv=$(get_svc_status openvpn@server)
+    s_ovpn_tcp=$(get_svc_status openvpn@tcp)
+    s_badvpn=$(get_svc_status badvpn-7100)
+    s_slowdns=$(get_svc_status slowdns)
+    s_udp=$(get_svc_status udp-custom)
+    s_api=$(get_svc_status tunnel-api)
+
+    local c_ssh=0 c_vmess=0 c_vless=0 c_trojan=0 c_ss=0
+    if [[ -r "$SSH_DB_PATH" ]]; then
+        c_ssh=$(awk -F'|' '$1 != "" { n++ } END { print n+0 }' "$SSH_DB_PATH" 2>/dev/null || echo 0)
+    fi
+    if [[ -r "$XRAY_DB_PATH" ]]; then
+        read -r c_vmess c_vless c_trojan c_ss < <(
+            awk -F'|' '
+                $1 == "vmess"       && $2 != "" { vm++ }
+                $1 == "vless"       && $2 != "" { vl++ }
+                $1 == "trojan"      && $2 != "" { tr++ }
+                $1 == "shadowsocks" && $2 != "" { ss++ }
+                END { printf "%d %d %d %d\n", vm+0, vl+0, tr+0, ss+0 }
+            ' "$XRAY_DB_PATH" 2>/dev/null || echo "0 0 0 0"
+        )
+    fi
+
+    local payload
+    payload=$(jq -cn \
+        --arg version "$ver" \
+        --arg domain "$domain" \
+        --arg ip "$ip" \
+        --arg s_ssh "$s_ssh" \
+        --arg s_ssh_ws "$s_ssh_ws" \
+        --arg s_ovpn_ws "$s_ovpn_ws" \
+        --arg s_ohp_ssh "$s_ohp_ssh" \
+        --arg s_ohp_ovpn "$s_ohp_ovpn" \
+        --arg s_nginx "$s_nginx" \
+        --arg s_haproxy "$s_haproxy" \
+        --arg s_xray "$s_xray" \
+        --arg s_ovpn_srv "$s_ovpn_srv" \
+        --arg s_ovpn_tcp "$s_ovpn_tcp" \
+        --arg s_badvpn "$s_badvpn" \
+        --arg s_slowdns "$s_slowdns" \
+        --arg s_udp "$s_udp" \
+        --arg s_api "$s_api" \
+        --argjson c_ssh "$((10#${c_ssh:-0}))" \
+        --argjson c_vmess "$((10#${c_vmess:-0}))" \
+        --argjson c_vless "$((10#${c_vless:-0}))" \
+        --argjson c_trojan "$((10#${c_trojan:-0}))" \
+        --argjson c_ss "$((10#${c_ss:-0}))" \
+        '{
+            ok: true,
+            service: "doctor-barmods-tunnel-api",
+            version: $version,
+            scope: "full-vps",
+            domain: $domain,
+            ip: $ip,
+            ports: {
+                openssh: [22, 109, 143, 442],
+                ssh_ssl: 443,
+                ssh_ws_http: 80,
+                ssh_ws_https: 443,
+                ohp_ssh: 8181,
+                ohp_openvpn: 8383,
+                openvpn_udp: 1194,
+                openvpn_tcp: 1194,
+                openvpn_ssl: 990,
+                openvpn_ws: 443,
+                badvpn: [7100, 7200, 7300],
+                xray_http: 80,
+                xray_tls: 443,
+                shadowsocks: 8388,
+                slowdns: [53, 5300],
+                udp_custom: "1-65535"
+            },
+            services: {
+                "ssh": $s_ssh,
+                "ssh-ws": $s_ssh_ws,
+                "ovpn-ws": $s_ovpn_ws,
+                "ohp-ssh": $s_ohp_ssh,
+                "ohp-openvpn": $s_ohp_ovpn,
+                "nginx": $s_nginx,
+                "haproxy": $s_haproxy,
+                "xray": $s_xray,
+                "openvpn@server": $s_ovpn_srv,
+                "openvpn@tcp": $s_ovpn_tcp,
+                "badvpn-7100": $s_badvpn,
+                "slowdns": $s_slowdns,
+                "udp-custom": $s_udp,
+                "tunnel-api": $s_api
+            },
+            accounts: {
+                ssh: $c_ssh,
+                vmess: $c_vmess,
+                vless: $c_vless,
+                trojan: $c_trojan,
+                shadowsocks: $c_ss
+            }
+        }')
+    send_response 200 "$payload"
+    exit 0
+}
+
+parse_positive_uint() {
+    local __ppu_val="$1" __ppu_max="${2:-36500}" __ppu_out="$3"
+    valid_uint "$__ppu_val" || return 1
+    (( ${#__ppu_val} <= 9 )) || return 1
+    local __ppu_n=$((10#$__ppu_val))
+    (( __ppu_n >= 1 && __ppu_n <= __ppu_max )) || return 1
+    printf -v "$__ppu_out" '%s' "$__ppu_n"
+    return 0
+}
+
+parse_nonneg_uint() {
+    local __pnu_val="$1" __pnu_max="${2:-1000000}" __pnu_out="$3"
+    valid_uint "$__pnu_val" || return 1
+    (( ${#__pnu_val} <= 9 )) || return 1
+    local __pnu_n=$((10#$__pnu_val))
+    (( __pnu_n >= 0 && __pnu_n <= __pnu_max )) || return 1
+    printf -v "$__pnu_out" '%s' "$__pnu_n"
+    return 0
+}
+
+handle_ssh_create() {
+    require_json_object 0
+    local username="" password="" days_raw="" days="" lip_raw="0" lip="0" qgb_raw="0" qgb="0"
+
+    if ! json_read_str username username || ! valid_username "$username"; then
+        send_error 400 "invalid_username" "Invalid or disallowed username"
+        exit 0
+    fi
+    if ! json_read_str password password || ! valid_password "$password"; then
+        send_error 400 "invalid_password" "Password must be 1-64 chars without pipe or newlines"
+        exit 0
+    fi
+    if ! json_read_scalar days days_raw || ! parse_positive_uint "$days_raw" 36500 days; then
+        send_error 400 "invalid_days" "days must be a positive integer"
+        exit 0
+    fi
+    if json_has_field limit_ip; then
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    run_mgr 201 "$SSH_MGR_BIN" --json add "$username" "$password" "$days" d "$lip" "$qgb"
+}
+
+handle_ssh_trial() {
+    require_json_object 1
+    local mins_raw="60" mins="60" username="" password="" lip_raw="1" lip="1" qgb_raw="0" qgb="0"
+
+    if json_has_field minutes; then
+        if ! json_read_scalar minutes mins_raw || ! parse_positive_uint "$mins_raw" 1440 mins; then
+            send_error 400 "invalid_minutes" "minutes must be an integer between 1 and 1440"
+            exit 0
+        fi
+    fi
+    if json_has_field username; then
+        if ! json_read_str username username || ! valid_username "$username"; then
+            send_error 400 "invalid_username" "Invalid or disallowed username"
+            exit 0
+        fi
+    else
+        username="trial-$(gen_hex 3)"
+    fi
+    if json_has_field password; then
+        if ! json_read_str password password || ! valid_password "$password"; then
+            send_error 400 "invalid_password" "Password must be 1-64 chars without pipe or newlines"
+            exit 0
+        fi
+    else
+        password="$(gen_hex 4)"
+    fi
+    if json_has_field limit_ip; then
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    run_mgr 201 "$SSH_MGR_BIN" --json add "$username" "$password" "$mins" m "$lip" "$qgb"
+}
+
+handle_ssh_renew() {
+    local username="$1"
+    valid_username "$username" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+    require_json_object 0
+
+    local days_raw="" days="" qgb_raw="" qgb="" extend="false"
+    if ! json_read_scalar days days_raw || ! parse_positive_uint "$days_raw" 36500 days; then
+        send_error 400 "invalid_days" "days must be a positive integer"
+        exit 0
+    fi
+    local -a args=( "$SSH_MGR_BIN" --json renew "$username" "$days" )
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+        args+=( "$qgb" )
+    fi
+    if json_has_field extend; then
+        if ! json_read_bool extend extend; then
+            send_error 400 "invalid_extend" "extend must be a boolean"
+            exit 0
+        fi
+        [[ "$extend" == "true" ]] && args+=( "--extend" )
+    fi
+    run_mgr 200 "${args[@]}"
+}
+
+handle_ssh_limit() {
+    local username="$1"
+    valid_username "$username" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+    require_json_object 0
+
+    local has_lip=0 has_qgb=0 lip_raw="" lip="" qgb_raw="" qgb="" q_digits=""
+    if json_has_field limit_ip; then
+        has_lip=1
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        has_qgb=1
+        if ! json_read_scalar quota_gb qgb_raw || [[ ! "$qgb_raw" =~ ^\+?[0-9]+$ ]]; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer or +N"
+            exit 0
+        fi
+        q_digits="${qgb_raw#+}"
+        if ! parse_nonneg_uint "$q_digits" 1000000 q_digits; then
+            send_error 400 "invalid_quota_gb" "quota_gb out of range"
+            exit 0
+        fi
+        if [[ "$qgb_raw" == +* ]]; then
+            qgb="+${q_digits}"
+        else
+            qgb="$q_digits"
+        fi
+    fi
+    if (( has_lip == 0 && has_qgb == 0 )); then
+        send_error 400 "validation_error" "At least one of limit_ip or quota_gb is required"
+        exit 0
+    fi
+    if (( has_lip == 1 && has_qgb == 0 )); then
+        run_mgr 200 "$SSH_MGR_BIN" --json edit-ip "$username" "$lip"
+    elif (( has_lip == 0 && has_qgb == 1 )); then
+        run_mgr 200 "$SSH_MGR_BIN" --json edit-quota "$username" "$qgb"
+    fi
+
+    if [[ ! -x "$SSH_MGR_BIN" ]]; then
+        send_error 500 "backend_unavailable" "Tunnel manager binary is not executable"
+        exit 0
+    fi
+    local out_ip rc_ip out_q rc_q merged http_status
+    out_ip=$("$SSH_MGR_BIN" --json edit-ip "$username" "$lip" 2>/dev/null)
+    rc_ip=$?
+    if (( rc_ip != 0 )); then
+        http_status=$(map_mgr_status "$rc_ip" 200)
+        if [[ -n "$out_ip" ]] && jq -e . >/dev/null 2>&1 <<< "$out_ip"; then
+            send_response "$http_status" "$out_ip"
+        else
+            send_error "$http_status" "backend_error" "Failed to update limit_ip"
+        fi
+        exit 0
+    fi
+    out_q=$("$SSH_MGR_BIN" --json edit-quota "$username" "$qgb" 2>/dev/null)
+    rc_q=$?
+    if (( rc_q != 0 )); then
+        http_status=$(map_mgr_status "$rc_q" 200)
+        if [[ -n "$out_q" ]] && jq -e . >/dev/null 2>&1 <<< "$out_q"; then
+            send_response "$http_status" "$out_q"
+        else
+            send_error "$http_status" "backend_error" "Failed to update quota_gb"
+        fi
+        exit 0
+    fi
+    merged=$(jq -cn --argjson a "$out_ip" --argjson b "$out_q" '$a + $b + {action:"edit-limit"}' 2>/dev/null || true)
+    if [[ -n "$merged" ]]; then
+        send_response 200 "$merged"
+    else
+        send_response 200 "$out_q"
+    fi
+    exit 0
+}
+
+handle_ssh_password() {
+    local username="$1" password=""
+    valid_username "$username" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+    require_json_object 0
+    if ! json_read_str password password || ! valid_password "$password"; then
+        send_error 400 "invalid_password" "Password must be 1-64 chars without pipe or newlines"
+        exit 0
+    fi
+    run_mgr 200 "$SSH_MGR_BIN" --json set-password "$username" "$password"
+}
+
+handle_xray_create() {
+    local proto="$1"
+    require_json_object 0
+    local username="" days_raw="" days="" lip_raw="0" lip="0" qgb_raw="0" qgb="0" custom_uid=""
+
+    if ! json_read_str username username || ! valid_username "$username"; then
+        send_error 400 "invalid_username" "Invalid or disallowed username"
+        exit 0
+    fi
+    if ! json_read_scalar days days_raw || ! parse_positive_uint "$days_raw" 36500 days; then
+        send_error 400 "invalid_days" "days must be a positive integer"
+        exit 0
+    fi
+    if json_has_field limit_ip; then
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    local -a args=( "$XRAY_MGR_BIN" --json add "$proto" "$username" "$days" d "$lip" "$qgb" )
+    if json_has_field uuid; then
+        if ! json_read_str uuid custom_uid || [[ ! "$custom_uid" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
+            send_error 400 "invalid_uuid" "uuid must match ^[a-zA-Z0-9_-]{1,64}$"
+            exit 0
+        fi
+        args+=( "$custom_uid" )
+    fi
+    run_mgr 201 "${args[@]}"
+}
+
+handle_xray_trial() {
+    local proto="$1"
+    require_json_object 1
+    local mins_raw="60" mins="60" username="" lip_raw="1" lip="1" qgb_raw="0" qgb="0"
+
+    if json_has_field minutes; then
+        if ! json_read_scalar minutes mins_raw || ! parse_positive_uint "$mins_raw" 1440 mins; then
+            send_error 400 "invalid_minutes" "minutes must be an integer between 1 and 1440"
+            exit 0
+        fi
+    fi
+    if json_has_field username; then
+        if ! json_read_str username username || ! valid_username "$username"; then
+            send_error 400 "invalid_username" "Invalid or disallowed username"
+            exit 0
+        fi
+    else
+        username="trial-$(gen_hex 3)"
+    fi
+    if json_has_field limit_ip; then
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    run_mgr 201 "$XRAY_MGR_BIN" --json add "$proto" "$username" "$mins" m "$lip" "$qgb"
+}
+
+handle_xray_renew() {
+    local proto="$1" username="$2"
+    valid_username "$username" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+    require_json_object 0
+
+    local days_raw="" days="" qgb_raw="" qgb="" extend="false"
+    if ! json_read_scalar days days_raw || ! parse_positive_uint "$days_raw" 36500 days; then
+        send_error 400 "invalid_days" "days must be a positive integer"
+        exit 0
+    fi
+    local -a args=( "$XRAY_MGR_BIN" --json renew "$proto" "$username" "$days" )
+    if json_has_field quota_gb; then
+        if ! json_read_scalar quota_gb qgb_raw || ! parse_nonneg_uint "$qgb_raw" 1000000 qgb; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer"
+            exit 0
+        fi
+        args+=( "$qgb" )
+    fi
+    if json_has_field extend; then
+        if ! json_read_bool extend extend; then
+            send_error 400 "invalid_extend" "extend must be a boolean"
+            exit 0
+        fi
+        [[ "$extend" == "true" ]] && args+=( "--extend" )
+    fi
+    run_mgr 200 "${args[@]}"
+}
+
+handle_xray_limit() {
+    local proto="$1" username="$2"
+    valid_username "$username" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+    require_json_object 0
+
+    local has_lip=0 has_qgb=0 lip_raw="" lip="" qgb_raw="" qgb="" q_digits=""
+    if json_has_field limit_ip; then
+        has_lip=1
+        if ! json_read_scalar limit_ip lip_raw || ! parse_nonneg_uint "$lip_raw" 10000 lip; then
+            send_error 400 "invalid_limit_ip" "limit_ip must be a non-negative integer"
+            exit 0
+        fi
+    fi
+    if json_has_field quota_gb; then
+        has_qgb=1
+        if ! json_read_scalar quota_gb qgb_raw || [[ ! "$qgb_raw" =~ ^\+?[0-9]+$ ]]; then
+            send_error 400 "invalid_quota_gb" "quota_gb must be a non-negative integer or +N"
+            exit 0
+        fi
+        q_digits="${qgb_raw#+}"
+        if ! parse_nonneg_uint "$q_digits" 1000000 q_digits; then
+            send_error 400 "invalid_quota_gb" "quota_gb out of range"
+            exit 0
+        fi
+        if [[ "$qgb_raw" == +* ]]; then
+            qgb="+${q_digits}"
+        else
+            qgb="$q_digits"
+        fi
+    fi
+    if (( has_lip == 0 && has_qgb == 0 )); then
+        send_error 400 "validation_error" "At least one of limit_ip or quota_gb is required"
+        exit 0
+    fi
+    if (( has_lip == 1 && has_qgb == 0 )); then
+        run_mgr 200 "$XRAY_MGR_BIN" --json edit-ip "$proto" "$username" "$lip"
+    elif (( has_lip == 0 && has_qgb == 1 )); then
+        run_mgr 200 "$XRAY_MGR_BIN" --json edit-quota "$proto" "$username" "$qgb"
+    fi
+
+    if [[ ! -x "$XRAY_MGR_BIN" ]]; then
+        send_error 500 "backend_unavailable" "Tunnel manager binary is not executable"
+        exit 0
+    fi
+    local out_ip rc_ip out_q rc_q merged http_status
+    out_ip=$("$XRAY_MGR_BIN" --json edit-ip "$proto" "$username" "$lip" 2>/dev/null)
+    rc_ip=$?
+    if (( rc_ip != 0 )); then
+        http_status=$(map_mgr_status "$rc_ip" 200)
+        if [[ -n "$out_ip" ]] && jq -e . >/dev/null 2>&1 <<< "$out_ip"; then
+            send_response "$http_status" "$out_ip"
+        else
+            send_error "$http_status" "backend_error" "Failed to update limit_ip"
+        fi
+        exit 0
+    fi
+    out_q=$("$XRAY_MGR_BIN" --json edit-quota "$proto" "$username" "$qgb" 2>/dev/null)
+    rc_q=$?
+    if (( rc_q != 0 )); then
+        http_status=$(map_mgr_status "$rc_q" 200)
+        if [[ -n "$out_q" ]] && jq -e . >/dev/null 2>&1 <<< "$out_q"; then
+            send_response "$http_status" "$out_q"
+        else
+            send_error "$http_status" "backend_error" "Failed to update quota_gb"
+        fi
+        exit 0
+    fi
+    merged=$(jq -cn --argjson a "$out_ip" --argjson b "$out_q" '$a + $b + {action:"edit-limit"}' 2>/dev/null || true)
+    if [[ -n "$merged" ]]; then
+        send_response 200 "$merged"
+    else
+        send_response 200 "$out_q"
+    fi
+    exit 0
+}
+
+handle_vps_backup_create() {
+    require_json_object 0
+    local pw=""
+    if ! json_read_str password pw || (( ${#pw} < 4 || ${#pw} > 128 )); then
+        send_error 400 "invalid_password" "password must be 4-128 chars"
+        exit 0
+    fi
+    run_mgr 201 "$VPS_MGR_BIN" backup-create "$pw"
+}
+
+handle_vps_backup_restore() {
+    require_json_object 0
+    local src="" pw="" insec="false" insec_flag="0"
+    if ! json_read_str source src || [[ -z "$src" ]]; then
+        send_error 400 "invalid_source" "source (backup URL or UID) is required"
+        exit 0
+    fi
+    if json_has_field password; then
+        if ! json_read_str password pw; then
+            send_error 400 "invalid_password" "password must be a single-line string"
+            exit 0
+        fi
+    fi
+    if json_has_field insecure; then
+        if ! json_read_bool insecure insec; then
+            send_error 400 "invalid_insecure" "insecure must be a boolean"
+            exit 0
+        fi
+        [[ "$insec" == "true" ]] && insec_flag="1"
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" backup-restore "$src" "$pw" "$insec_flag"
+}
+
+handle_vps_config_set() {
+    require_json_object 0
+    local cfg_key="" cfg_val=""
+    if ! json_read_str key cfg_key || [[ -z "$cfg_key" ]]; then
+        send_error 400 "invalid_key" "key is required"
+        exit 0
+    fi
+    if ! json_read_scalar value cfg_val; then
+        if json_read_bool value cfg_val; then
+            [[ "$cfg_val" == "true" ]] && cfg_val="1" || cfg_val="0"
+        else
+            send_error 400 "invalid_value" "value must be string, number, or boolean"
+            exit 0
+        fi
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" config-set "$cfg_key" "$cfg_val"
+}
+
+handle_vps_banner_set() {
+    require_json_object 0
+    local txt=""
+    if ! jq -e '(.text | type) == "string"' >/dev/null 2>&1 <<< "$REQ_BODY"; then
+        send_error 400 "invalid_banner" "text string is required"
+        exit 0
+    fi
+    txt=$(jq -r '.text' <<< "$REQ_BODY")
+    if (( ${#txt} < 1 || ${#txt} > 4096 )); then
+        send_error 400 "invalid_banner" "banner text must be 1-4096 chars"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" banner-set "$txt"
+}
+
+handle_vps_auto_reboot() {
+    require_json_object 0
+    local mode=""
+    if ! json_read_scalar mode mode || [[ -z "$mode" ]]; then
+        send_error 400 "invalid_mode" "mode must be 'off', 'wib', or hour 0-23"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" auto-reboot-set "$mode"
+}
+
+handle_vps_domain_pointing() {
+    require_json_object 1
+    local dom=""
+    if json_has_field domain; then
+        if ! json_read_str domain dom; then
+            send_error 400 "invalid_domain" "domain must be a string"
+            exit 0
+        fi
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" domain-pointing "$dom"
+}
+
+handle_vps_domain_change() {
+    require_json_object 0
+    local dom=""
+    if ! json_read_str domain dom || ! valid_domain "$dom"; then
+        send_error 400 "invalid_domain" "Valid domain is required"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" domain-change "$dom"
+}
+
+handle_vps_ssl_renew() {
+    require_json_object 1
+    local force="false" fflag="0"
+    if json_has_field force; then
+        if ! json_read_bool force force; then
+            send_error 400 "invalid_force" "force must be a boolean"
+            exit 0
+        fi
+        [[ "$force" == "true" ]] && fflag="1"
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" ssl-renew "$fflag"
+}
+
+handle_vps_extra_udp() {
+    require_json_object 0
+    local act=""
+    if ! json_read_str action act; then
+        send_error 400 "invalid_action" "action is required (install, restart, uninstall)"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" extra-udp "$act"
+}
+
+handle_vps_extra_slowdns() {
+    require_json_object 0
+    local act="" ns="" dns=""
+    if ! json_read_str action act; then
+        send_error 400 "invalid_action" "action is required"
+        exit 0
+    fi
+    json_has_field ns_domain && json_read_str ns_domain ns || true
+    json_has_field dns && json_read_str dns dns || true
+    if [[ "$act" == "change-dns" && -n "$dns" ]]; then
+        run_mgr 200 "$VPS_MGR_BIN" extra-slowdns "$act" "$dns"
+    else
+        run_mgr 200 "$VPS_MGR_BIN" extra-slowdns "$act" "$ns" "$dns"
+    fi
+}
+
+handle_vps_service_action() {
+    local svc="$1" act="${2:-}"
+    svc="${svc//%40/@}"
+    if [[ -z "$act" ]]; then
+        require_json_object 1
+        if json_has_field action; then
+            if ! json_read_str action act; then
+                send_error 400 "invalid_action" "action must be a string (status, start, stop, restart, reload)"
+                exit 0
+            fi
+        else
+            act="status"
+        fi
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" service-action "$svc" "$act"
+}
+
+handle_vps_factory_reset() {
+    require_json_object 0
+    local confirm=""
+    if ! json_read_str confirm confirm || [[ "$confirm" != "RESET" ]]; then
+        send_error 400 "confirm_required" "Body must include {\"confirm\":\"RESET\"}"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" factory-reset "$confirm"
+}
+
+handle_vps_telegram_set() {
+    require_json_object 0
+    local tok_mode="KEEP" tok_val="" cid_mode="KEEP" cid_val="" en_mode="KEEP" en_val="" changed=0
+    if json_has_field token; then
+        if ! json_read_str token tok_val; then
+            send_error 400 "invalid_token" "token must be a single-line string"
+            exit 0
+        fi
+        tok_mode="SET"
+        changed=1
+    fi
+    if json_has_field chat_id; then
+        if ! json_read_scalar chat_id cid_val; then
+            send_error 400 "invalid_chat_id" "chat_id must be a string or number"
+            exit 0
+        fi
+        cid_mode="SET"
+        changed=1
+    fi
+    if json_has_field enabled; then
+        if json_read_bool enabled en_val; then
+            [[ "$en_val" == "true" ]] && en_val="1" || en_val="0"
+        elif json_read_scalar enabled en_val && [[ "$en_val" == "0" || "$en_val" == "1" ]]; then
+            :
+        else
+            send_error 400 "invalid_enabled" "enabled must be a boolean or 0/1"
+            exit 0
+        fi
+        en_mode="SET"
+        changed=1
+    fi
+    if (( changed == 0 )); then
+        send_error 400 "validation_error" "At least one of token, chat_id, or enabled is required"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" telegram-set "$tok_mode" "$tok_val" "$cid_mode" "$cid_val" "$en_mode" "$en_val"
+}
+
+handle_vps_telegram_test() {
+    require_json_object 1
+    local msg=""
+    if json_has_field message; then
+        if ! json_read_str message msg; then
+            send_error 400 "invalid_message" "message must be a single-line string"
+            exit 0
+        fi
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" telegram-test "$msg"
+}
+
+handle_api_settings() {
+    require_json_object 0
+    local ip_mode="KEEP" ip_val="" cors_mode="KEEP" cors_val="" mc_mode="KEEP" mc_val="" changed=0
+    if json_has_field allow_ips; then
+        if ! json_read_str allow_ips ip_val; then
+            send_error 400 "invalid_allow_ips" "allow_ips must be a string"
+            exit 0
+        fi
+        ip_mode="SET"
+        changed=1
+    fi
+    if json_has_field cors_origins; then
+        if ! json_read_str cors_origins cors_val; then
+            send_error 400 "invalid_cors_origins" "cors_origins must be a string"
+            exit 0
+        fi
+        cors_mode="SET"
+        changed=1
+    fi
+    if json_has_field max_children; then
+        if ! json_read_scalar max_children mc_val || ! parse_positive_uint "$mc_val" 128 mc_val; then
+            send_error 400 "invalid_max_children" "max_children must be an integer between 1 and 128"
+            exit 0
+        fi
+        mc_mode="SET"
+        changed=1
+    fi
+    if (( changed == 0 )); then
+        send_error 400 "validation_error" "At least one of allow_ips, cors_origins, or max_children is required"
+        exit 0
+    fi
+    run_mgr 200 "$VPS_MGR_BIN" api-settings "$ip_mode" "$ip_val" "$cors_mode" "$cors_val" "$mc_mode" "$mc_val"
+}
+
+handle_api_endpoints() {
+    require_jq
+    local ver payload
+    ver=$(read_version)
+    payload=$(jq -cn --arg version "$ver" '{
+        ok: true,
+        service: "doctor-barmods-tunnel-api",
+        version: $version,
+        scope: "full-vps",
+        endpoints: {
+            meta: [
+                "GET /api/v1/health",
+                "GET /api/v1/endpoints",
+                "GET /api/v1/server/info"
+            ],
+            ssh: [
+                "GET /api/v1/ssh/users",
+                "GET /api/v1/ssh/users/locked",
+                "GET /api/v1/ssh/users/expired",
+                "GET /api/v1/ssh/online",
+                "GET /api/v1/ssh/users/{username}",
+                "POST /api/v1/ssh/users",
+                "POST /api/v1/ssh/trial",
+                "POST /api/v1/ssh/rebuild-db",
+                "POST /api/v1/ssh/users/{username}/renew",
+                "PATCH /api/v1/ssh/users/{username}/limit",
+                "PATCH /api/v1/ssh/users/{username}/password",
+                "POST /api/v1/ssh/users/{username}/lock",
+                "POST /api/v1/ssh/users/{username}/unlock",
+                "POST /api/v1/ssh/users/{username}/kick",
+                "DELETE /api/v1/ssh/users/{username}"
+            ],
+            openvpn: [
+                "GET /api/v1/ovpn/profiles",
+                "GET /api/v1/ovpn/profiles/{filename}"
+            ],
+            xray: [
+                "GET /api/v1/xray/users",
+                "GET /api/v1/xray/users/locked",
+                "GET /api/v1/xray/users/expired",
+                "GET /api/v1/xray/online",
+                "POST /api/v1/xray/sync",
+                "GET /api/v1/xray/users/{username}/protos",
+                "GET /api/v1/xray/{proto}/users",
+                "GET /api/v1/xray/{proto}/online",
+                "GET /api/v1/xray/{proto}/users/{username}",
+                "POST /api/v1/xray/{proto}/users",
+                "POST /api/v1/xray/{proto}/trial",
+                "POST /api/v1/xray/{proto}/users/{username}/renew",
+                "PATCH /api/v1/xray/{proto}/users/{username}/limit",
+                "POST /api/v1/xray/{proto}/users/{username}/lock",
+                "POST /api/v1/xray/{proto}/users/{username}/unlock",
+                "DELETE /api/v1/xray/{proto}/users/{username}"
+            ],
+            vps_monitoring: [
+                "GET /api/v1/vps/system",
+                "GET /api/v1/vps/monitor",
+                "POST /api/v1/vps/speedtest",
+                "GET /api/v1/vps/services",
+                "GET /api/v1/vps/services/{service}",
+                "POST /api/v1/vps/services/{service}",
+                "POST /api/v1/vps/services/{service}/{action}",
+                "GET /api/v1/vps/bandwidth",
+                "GET /api/v1/vps/ports",
+                "GET /api/v1/vps/license",
+                "GET /api/v1/vps/logs/{kind}"
+            ],
+            vps_backup: [
+                "GET /api/v1/vps/backups",
+                "POST /api/v1/vps/backups",
+                "POST /api/v1/vps/backups/restore",
+                "DELETE /api/v1/vps/backups/{uid}"
+            ],
+            vps_config: [
+                "GET /api/v1/vps/config",
+                "PATCH /api/v1/vps/config",
+                "GET /api/v1/vps/banner",
+                "POST /api/v1/vps/banner",
+                "GET /api/v1/vps/auto-reboot",
+                "POST /api/v1/vps/auto-reboot",
+                "GET /api/v1/vps/telegram",
+                "PATCH /api/v1/vps/telegram",
+                "POST /api/v1/vps/telegram/test"
+            ],
+            vps_maintenance: [
+                "POST /api/v1/vps/restart-all",
+                "POST /api/v1/vps/clear-cache",
+                "POST /api/v1/vps/clear-cache-file",
+                "POST /api/v1/vps/clear-logs",
+                "POST /api/v1/vps/purge-expired",
+                "POST /api/v1/vps/limit-guard",
+                "POST /api/v1/vps/fix-haproxy",
+                "POST /api/v1/vps/rebuild",
+                "POST /api/v1/vps/domain/pointing",
+                "POST /api/v1/vps/domain/change",
+                "POST /api/v1/vps/domain/fix",
+                "GET /api/v1/vps/ssl/info",
+                "POST /api/v1/vps/ssl/renew",
+                "POST /api/v1/vps/reboot",
+                "POST /api/v1/vps/factory-reset"
+            ],
+            vps_extra: [
+                "GET /api/v1/vps/extra",
+                "POST /api/v1/vps/extra/udp-custom",
+                "POST /api/v1/vps/extra/slowdns",
+                "GET /api/v1/vps/update/check",
+                "POST /api/v1/vps/update/run"
+            ],
+            api_admin: [
+                "GET /api/v1/api/status",
+                "PATCH /api/v1/api/settings",
+                "POST /api/v1/api/rotate-key"
+            ]
+        }
+    }')
+    send_response 200 "$payload"
+    exit 0
+}
+
+parse_query_lines() {
+    local pair k v lines="30"
+    if [[ -n "$REQ_QUERY" ]]; then
+        local IFS='&'
+        local -a pairs=()
+        read -r -a pairs <<< "$REQ_QUERY"
+        for pair in "${pairs[@]}"; do
+            [[ -z "$pair" ]] && continue
+            if [[ "$pair" == *=* ]]; then
+                k="${pair%%=*}"
+                v="${pair#*=}"
+                if [[ "$k" == "lines" ]]; then
+                    lines="$v"
+                fi
+            fi
+        done
+    fi
+    if ! parse_positive_uint "$lines" 200 lines; then
+        return 1
+    fi
+    printf '%s' "$lines"
+    return 0
+}
+
+parse_query_proto() {
+    local pair k v proto=""
+    [[ -z "$REQ_QUERY" ]] && return 0
+    local IFS='&'
+    local -a pairs=()
+    read -r -a pairs <<< "$REQ_QUERY"
+    for pair in "${pairs[@]}"; do
+        [[ -z "$pair" ]] && continue
+        if [[ "$pair" == *=* ]]; then
+            k="${pair%%=*}"
+            v="${pair#*=}"
+            if [[ "$k" == "proto" ]]; then
+                proto="$v"
+            fi
+        fi
+    done
+    if [[ -n "$proto" ]]; then
+        case "$proto" in
+            vmess|vless|trojan|shadowsocks) printf '%s' "$proto" ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+req_line=""
+if ! IFS= read -r -n 2049 -t 10 req_line; then
+    [[ -z "$req_line" ]] && exit 0
+fi
+if (( ${#req_line} > 2048 )); then
+    send_error 400 "bad_request" "Request line too long"
+    exit 0
+fi
+req_line="${req_line%$'\r'}"
+if [[ ! "$req_line" =~ ^([A-Z]{3,10})\ ([^[:space:]]+)\ (HTTP/1\.[01])$ ]]; then
+    send_error 400 "bad_request" "Malformed HTTP request line"
+    exit 0
+fi
+METHOD="${BASH_REMATCH[1]}"
+RAW_TARGET="${BASH_REMATCH[2]}"
+HTTP_VER="${BASH_REMATCH[3]}"
+
+hdr_count=0
+while true; do
+    line=""
+    if ! IFS= read -r -n 4097 -t 10 line; then
+        [[ -z "$line" ]] && break
+    fi
+    if (( ${#line} > 4096 )); then
+        send_error 400 "bad_request" "Header line too long"
+        exit 0
+    fi
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && break
+    hdr_count=$((hdr_count + 1))
+    if (( hdr_count > 64 )); then
+        send_error 400 "bad_request" "Too many headers"
+        exit 0
+    fi
+    if [[ "$line" != *:* ]]; then
+        send_error 400 "bad_request" "Malformed header"
+        exit 0
+    fi
+    hname="${line%%:*}"
+    hval="${line#*:}"
+    if [[ ! "$hname" =~ ^[A-Za-z0-9-]+$ ]]; then
+        send_error 400 "bad_request" "Invalid header name"
+        exit 0
+    fi
+    hname="${hname,,}"
+    hval=$(trim_ws "$hval")
+    case "$hname" in
+        authorization) HDR_AUTH="$hval" ;;
+        x-api-key)     HDR_API_KEY="$hval" ;;
+        content-length)
+            if [[ -n "$HDR_CONTENT_LENGTH" && "$HDR_CONTENT_LENGTH" != "$hval" ]]; then
+                send_error 400 "bad_request" "Conflicting Content-Length headers"
+                exit 0
+            fi
+            HDR_CONTENT_LENGTH="$hval"
+            ;;
+        transfer-encoding)
+            send_error 400 "bad_request" "Transfer-Encoding is not supported"
+            exit 0
+            ;;
+        content-type)    HDR_CONTENT_TYPE="$hval" ;;
+        origin)          HDR_ORIGIN="$hval" ;;
+        x-real-ip)       HDR_X_REAL_IP="$hval" ;;
+        x-forwarded-for) HDR_X_FORWARDED_FOR="$hval" ;;
+    esac
+done
+
+# Nginx overwrites X-Real-IP with $remote_addr; loopback fallback supports direct local checks.
+if [[ -n "$HDR_X_REAL_IP" ]]; then
+    if [[ "$HDR_X_REAL_IP" =~ ^[0-9a-fA-F.:]{2,64}$ ]]; then
+        CLIENT_IP="$HDR_X_REAL_IP"
+    else
+        CLIENT_IP="invalid"
+    fi
+else
+    CLIENT_IP="127.0.0.1"
+fi
+
+if [[ "$RAW_TARGET" == *"?"* ]]; then
+    REQ_PATH="${RAW_TARGET%%\?*}"
+    REQ_QUERY="${RAW_TARGET#*\?}"
+else
+    REQ_PATH="$RAW_TARGET"
+    REQ_QUERY=""
+fi
+
+# Reject path traversal, duplicate slashes, backslashes, NUL encodings, and non-ASCII bytes.
+_old_lc="${LC_ALL-}"
+LC_ALL=C
+_path_ok=1
+if [[ ! "$REQ_PATH" =~ ^/[!-~]+$ ]]; then
+    _path_ok=0
+elif [[ "$REQ_PATH" == *".."* || "$REQ_PATH" == *"//"* || "$REQ_PATH" == *\\* ]]; then
+    _path_ok=0
+fi
+if (( _path_ok == 1 )); then
+    _lp="${REQ_PATH,,}"
+    if [[ "$_lp" == *"%00"* || "$_lp" == *"%2e"* || "$_lp" == *"%2f"* || "$_lp" == *"%5c"* ]]; then
+        _path_ok=0
+    fi
+fi
+if (( _path_ok == 1 )) && [[ -n "$REQ_QUERY" ]]; then
+    _lq="${REQ_QUERY,,}"
+    if [[ ! "$REQ_QUERY" =~ ^[!-~]+$ || "$_lq" == *"%00"* ]]; then
+        _path_ok=0
+    fi
+fi
+if [[ -n "$_old_lc" ]]; then LC_ALL="$_old_lc"; else unset LC_ALL; fi
+if (( _path_ok == 0 )); then
+    send_error 400 "invalid_path" "Invalid request target"
+    exit 0
+fi
+if [[ "$REQ_PATH" != "/" ]]; then
+    REQ_PATH="${REQ_PATH%/}"
+fi
+
+CONTENT_LEN=0
+if [[ -n "$HDR_CONTENT_LENGTH" ]]; then
+    if [[ ! "$HDR_CONTENT_LENGTH" =~ ^[0-9]+$ ]]; then
+        send_error 400 "bad_request" "Invalid Content-Length"
+        exit 0
+    fi
+    _cl_norm="${HDR_CONTENT_LENGTH#"${HDR_CONTENT_LENGTH%%[!0]*}"}"
+    [[ -z "$_cl_norm" ]] && _cl_norm="0"
+    if (( ${#_cl_norm} > 7 )); then
+        send_error 413 "payload_too_large" "Request body exceeds 65536 bytes"
+        exit 0
+    fi
+    CONTENT_LEN=$((10#$_cl_norm))
+    if (( CONTENT_LEN > 65536 )); then
+        send_error 413 "payload_too_large" "Request body exceeds 65536 bytes"
+        exit 0
+    fi
+fi
+
+if (( CONTENT_LEN > 0 )); then
+    REQ_BODY=""
+    if (( _BASH_C_BYTE_LEN == 1 )); then
+        _old_lc="${LC_ALL-}"
+        LC_ALL=C
+        IFS= read -r -N "$CONTENT_LEN" -t 10 REQ_BODY || true
+        got_len=${#REQ_BODY}
+        if [[ -n "$_old_lc" ]]; then LC_ALL="$_old_lc"; else unset LC_ALL; fi
+    else
+        if command -v timeout >/dev/null 2>&1; then
+            _raw_body=$(timeout 10 dd bs="$CONTENT_LEN" count=1 iflag=fullblock 2>/dev/null; printf 'x') || _raw_body="x"
+        else
+            _raw_body=$(dd bs="$CONTENT_LEN" count=1 iflag=fullblock 2>/dev/null; printf 'x') || _raw_body="x"
+        fi
+        REQ_BODY="${_raw_body%x}"
+        byte_len "$REQ_BODY" got_len
+    fi
+    if (( got_len != CONTENT_LEN )); then
+        send_error 400 "bad_request" "Incomplete or malformed request body"
+        exit 0
+    fi
+fi
+
+if [[ "$METHOD" == "OPTIONS" && "$REQ_PATH" == /api/v1/* ]]; then
+    send_response 204 ""
+    exit 0
+fi
+
+if [[ "$METHOD" == "GET" && "$REQ_PATH" == "/api/v1/health" ]]; then
+    ver=$(json_escape "$(read_version)")
+    send_response 200 "{\"ok\":true,\"service\":\"doctor-barmods-tunnel-api\",\"version\":\"${ver}\",\"scope\":\"full-vps\"}"
+    exit 0
+fi
+
+if [[ -z "$API_KEY" ]]; then
+    send_error 503 "service_unavailable" "API key is not configured"
+    exit 0
+fi
+
+PRESENTED_KEY=""
+if [[ "$HDR_AUTH" =~ ^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+(.+)$ ]]; then
+    PRESENTED_KEY=$(trim_ws "${BASH_REMATCH[1]}")
+elif [[ -n "$HDR_API_KEY" ]]; then
+    PRESENTED_KEY="$HDR_API_KEY"
+fi
+
+if [[ -z "$PRESENTED_KEY" ]] || ! const_time_eq "$API_KEY" "$PRESENTED_KEY"; then
+    send_error 401 "unauthorized" "Invalid or missing API key"
+    exit 0
+fi
+
+if ! check_ip_allowlist; then
+    send_error 403 "forbidden" "Client IP is not in allowlist"
+    exit 0
+fi
+
+# Full-VPS & tunneling endpoint dispatch.
+case "${METHOD} ${REQ_PATH}" in
+    "GET /api/v1/endpoints")
+        handle_api_endpoints
+        ;;
+    "GET /api/v1/server/info")
+        handle_server_info
+        ;;
+    "GET /api/v1/ssh/users")
+        run_mgr 200 "$SSH_MGR_BIN" --json list
+        ;;
+    "GET /api/v1/ssh/users/locked")
+        run_mgr 200 "$SSH_MGR_BIN" --json list-locked
+        ;;
+    "GET /api/v1/ssh/users/expired")
+        run_mgr 200 "$SSH_MGR_BIN" --json expired
+        ;;
+    "GET /api/v1/ssh/online")
+        run_mgr 200 "$VPS_MGR_BIN" ssh-online
+        ;;
+    "POST /api/v1/ssh/users")
+        handle_ssh_create
+        ;;
+    "POST /api/v1/ssh/trial")
+        handle_ssh_trial
+        ;;
+    "POST /api/v1/ssh/rebuild-db")
+        run_mgr 200 "$SSH_MGR_BIN" --json rebuild-db
+        ;;
+    "GET /api/v1/ovpn/profiles")
+        run_mgr 200 "$VPS_MGR_BIN" ovpn-list
+        ;;
+    "GET /api/v1/xray/users")
+        q_proto=""
+        if ! q_proto=$(parse_query_proto); then
+            send_error 400 "invalid_proto" "Protocol must be vmess, vless, trojan, or shadowsocks"
+            exit 0
+        fi
+        if [[ -n "$q_proto" ]]; then
+            run_mgr 200 "$XRAY_MGR_BIN" --json list "$q_proto"
+        else
+            run_mgr 200 "$XRAY_MGR_BIN" --json list
+        fi
+        ;;
+    "GET /api/v1/xray/users/locked")
+        run_mgr 200 "$XRAY_MGR_BIN" --json list-locked
+        ;;
+    "GET /api/v1/xray/users/expired")
+        run_mgr 200 "$XRAY_MGR_BIN" --json expired
+        ;;
+    "GET /api/v1/xray/online")
+        q_proto=""
+        if ! q_proto=$(parse_query_proto); then
+            send_error 400 "invalid_proto" "Protocol must be vmess, vless, trojan, or shadowsocks"
+            exit 0
+        fi
+        if [[ -n "$q_proto" ]]; then
+            run_mgr 200 "$VPS_MGR_BIN" xray-online "$q_proto"
+        else
+            run_mgr 200 "$VPS_MGR_BIN" xray-online
+        fi
+        ;;
+    "POST /api/v1/xray/sync")
+        run_mgr 200 "$VPS_MGR_BIN" xray-sync
+        ;;
+    "GET /api/v1/vps/system")
+        run_mgr 200 "$VPS_MGR_BIN" system-info
+        ;;
+    "GET /api/v1/vps/monitor")
+        run_mgr 200 "$VPS_MGR_BIN" monitor
+        ;;
+    "POST /api/v1/vps/speedtest")
+        run_mgr 200 "$VPS_MGR_BIN" speedtest
+        ;;
+    "GET /api/v1/vps/services")
+        run_mgr 200 "$VPS_MGR_BIN" services
+        ;;
+    "GET /api/v1/vps/bandwidth")
+        run_mgr 200 "$VPS_MGR_BIN" bandwidth
+        ;;
+    "GET /api/v1/vps/ports")
+        run_mgr 200 "$VPS_MGR_BIN" ports
+        ;;
+    "GET /api/v1/vps/license")
+        run_mgr 200 "$VPS_MGR_BIN" license-status
+        ;;
+    "GET /api/v1/vps/backups")
+        run_mgr 200 "$VPS_MGR_BIN" backup-list
+        ;;
+    "POST /api/v1/vps/backups")
+        handle_vps_backup_create
+        ;;
+    "POST /api/v1/vps/backups/restore")
+        handle_vps_backup_restore
+        ;;
+    "GET /api/v1/vps/config")
+        run_mgr 200 "$VPS_MGR_BIN" config-get
+        ;;
+    "PATCH /api/v1/vps/config")
+        handle_vps_config_set
+        ;;
+    "GET /api/v1/vps/banner")
+        run_mgr 200 "$VPS_MGR_BIN" banner-get
+        ;;
+    "POST /api/v1/vps/banner"|"PATCH /api/v1/vps/banner"|"PUT /api/v1/vps/banner")
+        handle_vps_banner_set
+        ;;
+    "GET /api/v1/vps/auto-reboot")
+        run_mgr 200 "$VPS_MGR_BIN" auto-reboot-get
+        ;;
+    "POST /api/v1/vps/auto-reboot")
+        handle_vps_auto_reboot
+        ;;
+    "GET /api/v1/vps/telegram")
+        run_mgr 200 "$VPS_MGR_BIN" telegram-get
+        ;;
+    "PATCH /api/v1/vps/telegram"|"POST /api/v1/vps/telegram")
+        handle_vps_telegram_set
+        ;;
+    "POST /api/v1/vps/telegram/test")
+        handle_vps_telegram_test
+        ;;
+    "POST /api/v1/vps/restart-all")
+        run_mgr 200 "$VPS_MGR_BIN" restart-all
+        ;;
+    "POST /api/v1/vps/clear-cache")
+        run_mgr 200 "$VPS_MGR_BIN" clear-cache
+        ;;
+    "POST /api/v1/vps/clear-cache-file")
+        run_mgr 200 "$VPS_MGR_BIN" clear-cache-file
+        ;;
+    "POST /api/v1/vps/clear-logs")
+        run_mgr 200 "$VPS_MGR_BIN" clear-logs
+        ;;
+    "POST /api/v1/vps/purge-expired")
+        run_mgr 200 "$VPS_MGR_BIN" purge-expired
+        ;;
+    "POST /api/v1/vps/limit-guard")
+        run_mgr 200 "$VPS_MGR_BIN" run-limit-guard
+        ;;
+    "POST /api/v1/vps/fix-haproxy")
+        run_mgr 200 "$VPS_MGR_BIN" fix-haproxy
+        ;;
+    "POST /api/v1/vps/rebuild")
+        run_mgr 200 "$VPS_MGR_BIN" rebuild-services
+        ;;
+    "POST /api/v1/vps/domain/pointing")
+        handle_vps_domain_pointing
+        ;;
+    "POST /api/v1/vps/domain/change")
+        handle_vps_domain_change
+        ;;
+    "POST /api/v1/vps/domain/fix")
+        run_mgr 200 "$VPS_MGR_BIN" domain-fix
+        ;;
+    "GET /api/v1/vps/ssl"|"GET /api/v1/vps/ssl/info")
+        run_mgr 200 "$VPS_MGR_BIN" ssl-info
+        ;;
+    "POST /api/v1/vps/ssl/renew")
+        handle_vps_ssl_renew
+        ;;
+    "POST /api/v1/vps/reboot")
+        run_mgr 200 "$VPS_MGR_BIN" reboot
+        ;;
+    "POST /api/v1/vps/factory-reset")
+        handle_vps_factory_reset
+        ;;
+    "GET /api/v1/vps/extra")
+        run_mgr 200 "$VPS_MGR_BIN" extra-status
+        ;;
+    "POST /api/v1/vps/extra/udp-custom")
+        handle_vps_extra_udp
+        ;;
+    "POST /api/v1/vps/extra/slowdns")
+        handle_vps_extra_slowdns
+        ;;
+    "GET /api/v1/vps/update/check")
+        run_mgr 200 "$VPS_MGR_BIN" update-check
+        ;;
+    "POST /api/v1/vps/update/run")
+        run_mgr 200 "$VPS_MGR_BIN" update-run
+        ;;
+    "GET /api/v1/api/status")
+        run_mgr 200 "$VPS_MGR_BIN" api-status
+        ;;
+    "PATCH /api/v1/api/settings"|"POST /api/v1/api/settings")
+        handle_api_settings
+        ;;
+    "POST /api/v1/api/rotate-key")
+        run_mgr 200 "$VPS_MGR_BIN" api-rotate-key
+        ;;
+esac
+
+case "$REQ_PATH" in
+    /api/v1/health|/api/v1/endpoints|/api/v1/server/info|\
+    /api/v1/ssh/users|/api/v1/ssh/users/locked|/api/v1/ssh/users/expired|/api/v1/ssh/online|/api/v1/ssh/trial|/api/v1/ssh/rebuild-db|\
+    /api/v1/ovpn/profiles|\
+    /api/v1/xray/users|/api/v1/xray/users/locked|/api/v1/xray/users/expired|/api/v1/xray/online|/api/v1/xray/sync|\
+    /api/v1/vps/system|/api/v1/vps/monitor|/api/v1/vps/speedtest|/api/v1/vps/services|/api/v1/vps/bandwidth|/api/v1/vps/ports|/api/v1/vps/license|\
+    /api/v1/vps/backups|/api/v1/vps/backups/restore|\
+    /api/v1/vps/config|/api/v1/vps/banner|/api/v1/vps/auto-reboot|/api/v1/vps/telegram|/api/v1/vps/telegram/test|\
+    /api/v1/vps/restart-all|/api/v1/vps/clear-cache|/api/v1/vps/clear-cache-file|/api/v1/vps/clear-logs|/api/v1/vps/purge-expired|/api/v1/vps/limit-guard|\
+    /api/v1/vps/fix-haproxy|/api/v1/vps/rebuild|/api/v1/vps/domain/pointing|/api/v1/vps/domain/change|/api/v1/vps/domain/fix|\
+    /api/v1/vps/ssl|/api/v1/vps/ssl/info|/api/v1/vps/ssl/renew|/api/v1/vps/reboot|/api/v1/vps/factory-reset|\
+    /api/v1/vps/extra|/api/v1/vps/extra/udp-custom|/api/v1/vps/extra/slowdns|/api/v1/vps/update/check|/api/v1/vps/update/run|\
+    /api/v1/api/status|/api/v1/api/settings|/api/v1/api/rotate-key)
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+        ;;
+esac
+
+if [[ "$REQ_PATH" =~ ^/api/v1/vps/logs/([^/]+)$ ]]; then
+    log_kind="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "GET" ]]; then
+        q_lines=""
+        if ! q_lines=$(parse_query_lines); then
+            send_error 400 "invalid_lines" "lines must be an integer between 1 and 200"
+            exit 0
+        fi
+        run_mgr 200 "$VPS_MGR_BIN" logs "$log_kind" "$q_lines"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/vps/services/([^/]+)$ ]]; then
+    svc="${BASH_REMATCH[1]}"
+    case "$METHOD" in
+        GET)
+            handle_vps_service_action "$svc" "status"
+            ;;
+        POST)
+            handle_vps_service_action "$svc"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/vps/services/([^/]+)/([^/]+)$ ]]; then
+    svc="${BASH_REMATCH[1]}"
+    act="${BASH_REMATCH[2]}"
+    if [[ "$METHOD" == "POST" ]]; then
+        handle_vps_service_action "$svc" "$act"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/vps/backups/([^/]+)$ ]]; then
+    buid="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "DELETE" ]]; then
+        run_mgr 200 "$VPS_MGR_BIN" backup-delete "$buid"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/ovpn/profiles/([^/]+)$ ]]; then
+    ovpn_f="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "GET" ]]; then
+        run_mgr 200 "$VPS_MGR_BIN" ovpn-get "$ovpn_f"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/ssh/users/([^/]+)$ ]]; then
+    u="${BASH_REMATCH[1]}"
+    case "$METHOD" in
+        GET)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$SSH_MGR_BIN" --json details "$u"
+            ;;
+        DELETE)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$SSH_MGR_BIN" --json del "$u"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/ssh/users/([^/]+)/(renew|limit|password|lock|unlock|kick)$ ]]; then
+    u="${BASH_REMATCH[1]}"
+    act="${BASH_REMATCH[2]}"
+    case "${METHOD}:${act}" in
+        POST:renew)
+            handle_ssh_renew "$u"
+            ;;
+        PATCH:limit)
+            handle_ssh_limit "$u"
+            ;;
+        PATCH:password|POST:password)
+            handle_ssh_password "$u"
+            ;;
+        POST:lock)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$SSH_MGR_BIN" --json lock "$u"
+            ;;
+        POST:unlock)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$SSH_MGR_BIN" --json unlock "$u"
+            ;;
+        POST:kick)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$SSH_MGR_BIN" --json kick "$u"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/users/([^/]+)/protos$ ]]; then
+    u="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "GET" ]]; then
+        valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+        run_mgr 200 "$XRAY_MGR_BIN" --json protos "$u"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/(vmess|vless|trojan|shadowsocks)/users$ ]]; then
+    p="${BASH_REMATCH[1]}"
+    case "$METHOD" in
+        GET)
+            run_mgr 200 "$XRAY_MGR_BIN" --json list "$p"
+            ;;
+        POST)
+            handle_xray_create "$p"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/(vmess|vless|trojan|shadowsocks)/online$ ]]; then
+    p="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "GET" ]]; then
+        run_mgr 200 "$VPS_MGR_BIN" xray-online "$p"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/(vmess|vless|trojan|shadowsocks)/trial$ ]]; then
+    p="${BASH_REMATCH[1]}"
+    if [[ "$METHOD" == "POST" ]]; then
+        handle_xray_trial "$p"
+    else
+        send_error 405 "method_not_allowed" "Method not allowed"
+        exit 0
+    fi
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/(vmess|vless|trojan|shadowsocks)/users/([^/]+)$ ]]; then
+    p="${BASH_REMATCH[1]}"
+    u="${BASH_REMATCH[2]}"
+    case "$METHOD" in
+        GET)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$XRAY_MGR_BIN" --json details "$p" "$u"
+            ;;
+        DELETE)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$XRAY_MGR_BIN" --json del "$p" "$u"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+if [[ "$REQ_PATH" =~ ^/api/v1/xray/(vmess|vless|trojan|shadowsocks)/users/([^/]+)/(renew|limit|lock|unlock)$ ]]; then
+    p="${BASH_REMATCH[1]}"
+    u="${BASH_REMATCH[2]}"
+    act="${BASH_REMATCH[3]}"
+    case "${METHOD}:${act}" in
+        POST:renew)
+            handle_xray_renew "$p" "$u"
+            ;;
+        PATCH:limit)
+            handle_xray_limit "$p" "$u"
+            ;;
+        POST:lock)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$XRAY_MGR_BIN" --json lock "$p" "$u"
+            ;;
+        POST:unlock)
+            valid_username "$u" || { send_error 400 "invalid_username" "Invalid or disallowed username"; exit 0; }
+            run_mgr 200 "$XRAY_MGR_BIN" --json unlock "$p" "$u"
+            ;;
+        *)
+            send_error 405 "method_not_allowed" "Method not allowed"
+            exit 0
+            ;;
+    esac
+fi
+
+send_error 404 "not_found" "Endpoint not found"
+exit 0
