@@ -1,0 +1,20 @@
+[Unit]
+Description=Doctor Barmods Tunneling REST API
+After=network-online.target xray.service nginx.service
+Wants=network-online.target
+
+[Service]
+# Runs as root so ssh-mgr and xray-mgr can manage system accounts, iptables, and Xray config.
+# Exposure is restricted to 127.0.0.1 with constant-time API key auth and strict tunneling routes.
+Type=simple
+ExecStart=/usr/local/bin/tunnel-api
+Restart=always
+RestartSec=2s
+LimitNOFILE=65536
+TasksMax=256
+UMask=0077
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target
