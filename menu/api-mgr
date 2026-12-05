@@ -1,0 +1,588 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# shellcheck disable=SC1090
+source "${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+
+if [[ "${LC_CTYPE:-${LC_ALL:-${LANG:-}}}" != *[Uu][Tt][Ff]* ]]; then
+    if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
+        export LC_CTYPE=C.UTF-8
+    elif locale -a 2>/dev/null | grep -qiE '^en_us\.utf-?8$'; then
+        export LC_CTYPE=en_US.UTF-8
+    fi
+fi
+
+DIM='\033[2m'
+HT="${HT:-\033[1;91m}"
+UI_TOT=67
+UI_W=65
+_UI_VLEN=0
+
+API_ENV_FILE="${TUNNEL_API_ENV:-${TUNNEL_CONF_DIR}/api.env}"
+API_LOG_FILE="${TUNNEL_API_LOG:-/var/log/tunnel-api.log}"
+NGINX_CONF_FILE="${NGINX_CONF:-/etc/nginx/sites-available/tunneling}"
+API_ENV_ALLOWED_KEYS='^(API_KEY|API_PORT|API_ALLOW_IPS|API_CORS_ORIGINS|API_ENABLED|API_MAX_CHILDREN)$'
+
+API_ENABLED="1"
+API_KEY=""
+API_PORT="10080"
+API_ALLOW_IPS=""
+API_CORS_ORIGINS="*"
+API_MAX_CHILDREN="32"
+
+load_api_env() {
+    API_ENABLED="1"
+    API_KEY=""
+    API_PORT="10080"
+    API_ALLOW_IPS=""
+    API_CORS_ORIGINS="*"
+    API_MAX_CHILDREN="32"
+    if [[ -f "$API_ENV_FILE" ]]; then
+        safe_load_conf "$API_ENV_FILE" "$API_ENV_ALLOWED_KEYS" || true
+    fi
+    if [[ "${API_PORT:-10080}" =~ ^[0-9]+$ ]]; then
+        API_PORT=$((10#$API_PORT))
+    else
+        API_PORT=10080
+    fi
+    (( API_PORT >= 1024 && API_PORT <= 65535 )) || API_PORT=10080
+    if [[ "${API_MAX_CHILDREN:-32}" =~ ^[0-9]+$ ]]; then
+        API_MAX_CHILDREN=$((10#$API_MAX_CHILDREN))
+    else
+        API_MAX_CHILDREN=32
+    fi
+    (( API_MAX_CHILDREN >= 1 && API_MAX_CHILDREN <= 128 )) || API_MAX_CHILDREN=32
+}
+
+gen_api_key() {
+    local hex=""
+    if command -v openssl >/dev/null 2>&1; then
+        hex=$(openssl rand -hex 24 2>/dev/null || true)
+    fi
+    if [[ ! "$hex" =~ ^[0-9a-fA-F]{48}$ && -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+        hex=$(od -An -tx1 -N 24 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    fi
+    if [[ ! "$hex" =~ ^[0-9a-fA-F]{48}$ ]]; then
+        return 1
+    fi
+    printf 'db_%s' "${hex,,}"
+}
+
+_save_api_env_locked() {
+    local dir tmp
+    dir=$(dirname "$API_ENV_FILE")
+    mkdir -p "$dir" || return 1
+    (
+        umask 077
+        tmp=$(mktemp "${dir}/.api.env.XXXXXX") || exit 1
+        trap 'rm -f "${tmp:-}"' EXIT
+        cat > "$tmp" <<EOF
+API_ENABLED="$(conf_escape "${API_ENABLED:-1}")"
+API_KEY="$(conf_escape "${API_KEY:-}")"
+API_PORT="$(conf_escape "${API_PORT:-10080}")"
+API_ALLOW_IPS="$(conf_escape "${API_ALLOW_IPS:-}")"
+API_CORS_ORIGINS="$(conf_escape "${API_CORS_ORIGINS-*}")"
+API_MAX_CHILDREN="$(conf_escape "${API_MAX_CHILDREN:-32}")"
+EOF
+        chmod 600 "$tmp"
+        mv -f "$tmp" "$API_ENV_FILE"
+        trap - EXIT
+    )
+}
+
+save_api_env() {
+    tunnel_with_lock api _save_api_env_locked
+}
+
+mask_api_key() {
+    local k="${1:-}" len
+    len=${#k}
+    if (( len == 0 )); then
+        printf '%s' "(not configured)"
+    elif (( len <= 12 )); then
+        printf '%s' "****"
+    else
+        printf '%s...%s' "${k:0:7}" "${k: -4}"
+    fi
+}
+
+get_api_domain() {
+    local domain=""
+    if [[ -r "$NGINX_CONF_FILE" ]]; then
+        domain=$(awk '/^[[:space:]]*server_name[[:space:]]+/{
+            for (i=2; i<=NF; i++) {
+                gsub(/;$/, "", $i)
+                if ($i != "" && $i != "_" && $i != "yourdomain.com" && $i != "__DOMAIN__") { print $i; exit }
+            }
+        }' "$NGINX_CONF_FILE" 2>/dev/null || true)
+    fi
+    if [[ -z "$domain" ]] && command -v ip >/dev/null 2>&1; then
+        domain=$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1 || true)
+    fi
+    [[ -n "$domain" ]] || domain="yourdomain.com"
+    printf '%s' "$domain"
+}
+
+get_api_status() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active tunnel-api >/dev/null 2>&1; then
+        printf '%s' "ACTIVE"
+    else
+        printf '%s' "STOPPED"
+    fi
+}
+
+trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+valid_ipv6() {
+    local ip="$1"
+    [[ "$ip" == *:*:* && "$ip" =~ ^[0-9a-fA-F:]{2,45}$ ]]
+}
+
+_ui_vlen() {
+    local s="" re=$'\x1b\[[0-9;]*[A-Za-z]'
+    printf -v s '%b' "$1"
+    while [[ "$s" =~ $re ]]; do
+        s="${s//"${BASH_REMATCH[0]}"/}"
+    done
+    _UI_VLEN=${#s}
+}
+
+ui_repeat() {
+    local ch="$1" n="$2" out="" i
+    (( n <= 0 )) && return
+    for (( i = 0; i < n; i++ )); do out+="$ch"; done
+    printf '%s' "$out"
+}
+
+ui_trunc() {
+    local s="$1" max="$2"
+    if (( ${#s} > max )); then
+        printf '%s..' "${s:0:$((max - 2))}"
+    else
+        printf '%s' "$s"
+    fi
+}
+
+heart_row() {
+    local ind="$1" lch="$2" rch="$3" align="$4" content="$5"
+    local inner pad lpad rpad
+    _ui_vlen "$content"
+    inner=$(( UI_TOT - 2 * ind - ${#lch} - ${#rch} ))
+    if [[ "$align" == "c" ]]; then
+        lpad=$(( (inner - _UI_VLEN) / 2 ))
+        (( lpad < 0 )) && lpad=0
+        rpad=$(( inner - _UI_VLEN - lpad ))
+        (( rpad < 0 )) && rpad=0
+        printf "%*s%b%s%b%*s%b%*s%b%s%b\n" \
+            "$ind" "" "$TH2" "$lch" "$NC" "$lpad" "" "$content" "$rpad" "" "$TH2" "$rch" "$NC"
+    else
+        pad=$(( inner - _UI_VLEN ))
+        (( pad < 0 )) && pad=0
+        printf "%*s%b%s%b%b%*s%b%s%b\n" \
+            "$ind" "" "$TH2" "$lch" "$NC" "$content" "$pad" "" "$TH2" "$rch" "$NC"
+    fi
+}
+
+ui_box_top() {
+    printf "%b         .━━━━━━━━━━━━━━━.               .━━━━━━━━━━━━━━━.         %b\n" "$TH" "$NC"
+    printf "%b      ╱'                  '╲           ╱'                  '╲      %b\n" "$TH" "$NC"
+    printf "%b   ╱'                       '╲       ╱'                       '╲   %b\n" "$TH" "$NC"
+    printf "%b ╱'                           '╲ %b♥%b ╱'                           '╲ %b\n" "$TH2" "$HT" "$TH2" "$NC"
+}
+
+ui_box_mid() {
+    heart_row 0 "│" "│" c "${TH2}$(ui_repeat "─" 28) ${HT}♥${TH2} $(ui_repeat "─" 28)${NC}"
+}
+
+ui_box_bot() {
+    printf "%b ╲___                                                         ___╱ %b\n" "$TH2" "$NC"
+    printf "%b     ╲______                                           ______╱     %b\n" "$TH2" "$NC"
+    printf "%b            ╲________                         ________╱            %b\n" "$TH" "$NC"
+    printf "%b                     ╲________       ________╱                     %b\n" "$TH" "$NC"
+    printf "%b                              ╲  %b♥%b  ╱                              %b\n" "$TH" "$HT" "$TH" "$NC"
+    printf "%b                                 ♥                                 %b\n" "$HT" "$NC"
+}
+
+ui_section() {
+    local title="$1" fill
+    fill=$(( UI_W - 5 - ${#title} ))
+    (( fill < 1 )) && fill=1
+    printf "%b│ %b♥%b %b%s%b %b%s │%b\n" "$TH2" "$HT" "$NC" "$TH" "$title" "$NC" "$TH2" "$(ui_repeat "─" "$fill")" "$NC"
+}
+
+ui_row_center() {
+    heart_row 0 "│" "│" c "$2"
+}
+
+ui_info_row() {
+    local k="$1" v="$2" c="${3:-$WH}"
+    v=$(ui_trunc "$v" 49)
+    heart_row 0 "│" "│" l "  ${DIM}$(printf '%-9s' "$k")${NC} ${DIM}:${NC} ${c}${v}${NC}"
+}
+
+ui_menu_row() {
+    local n1="$1" l1="$2"
+    l1=$(ui_trunc "$l1" 55)
+    heart_row 0 "│" "│" l "  ${TH}[${n1}]${NC} ${WH}${l1}${NC}"
+}
+
+pause_enter() {
+    echo ""
+    read -rp "  Tekan Enter untuk kembali..." _ || true
+}
+
+cmd_status() {
+    load_api_env
+    local st domain allow_disp cors_disp
+    st=$(get_api_status)
+    domain=$(get_api_domain)
+    allow_disp="${API_ALLOW_IPS:-Any (API key required)}"
+    cors_disp="${API_CORS_ORIGINS:-disabled}"
+    printf 'Service     : %s\n' "$st"
+    printf 'Base URL    : https://%s/api/v1\n' "$domain"
+    printf 'Local Bind  : 127.0.0.1:%s\n' "$API_PORT"
+    printf 'API Key     : %s\n' "$(mask_api_key "$API_KEY")"
+    printf 'IP Allowlist: %s\n' "$allow_disp"
+    printf 'CORS Origins: %s\n' "$cors_disp"
+}
+
+cmd_key() {
+    load_api_env
+    if [[ -z "$API_KEY" ]]; then
+        echo "[-] API key belum dikonfigurasi di ${API_ENV_FILE}." >&2
+        return 1
+    fi
+    printf '%s\n' "$API_KEY"
+}
+
+cmd_enable() {
+    load_api_env
+    if [[ -z "$API_KEY" ]]; then
+        if ! API_KEY=$(gen_api_key); then
+            echo "[-] Gagal generate API key baru." >&2
+            return 1
+        fi
+    fi
+    API_ENABLED="1"
+    if ! save_api_env; then
+        echo "[-] Gagal menyimpan ${API_ENV_FILE}." >&2
+        return 1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable tunnel-api >/dev/null 2>&1 || true
+        systemctl restart tunnel-api
+    fi
+    echo "[+] REST API diaktifkan (127.0.0.1:${API_PORT})."
+}
+
+cmd_disable() {
+    load_api_env
+    API_ENABLED="0"
+    save_api_env || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop tunnel-api >/dev/null 2>&1 || true
+        systemctl disable tunnel-api >/dev/null 2>&1 || true
+    fi
+    echo "[+] REST API dihentikan dan dinonaktifkan."
+}
+
+cmd_rotate_key() {
+    local force=0
+    [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]] && force=1
+    load_api_env
+    if [[ "$force" -ne 1 ]]; then
+        local ans=""
+        read -rp "  Rotasi API key? Semua bot/website lama harus update key [y/N]: " ans || true
+        [[ "$ans" =~ ^[Yy]$ ]] || { echo "  Dibatalkan."; return 0; }
+    fi
+    local new_key=""
+    if ! new_key=$(gen_api_key); then
+        echo "[-] Gagal generate API key baru." >&2
+        return 1
+    fi
+    API_KEY="$new_key"
+    if ! save_api_env; then
+        echo "[-] Gagal menulis ${API_ENV_FILE}." >&2
+        return 1
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active tunnel-api >/dev/null 2>&1; then
+        systemctl restart tunnel-api >/dev/null 2>&1 || true
+    fi
+    echo "[+] API key berhasil diganti: $(mask_api_key "$API_KEY")"
+    echo "    Gunakan 'api-mgr key' atau menu [03] untuk melihat key lengkap."
+}
+
+cmd_test() {
+    load_api_env
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "[-] curl tidak ditemukan." >&2
+        return 1
+    fi
+    local base="http://127.0.0.1:${API_PORT}/api/v1"
+    local health_out info_out
+
+    echo "[*] GET ${base}/health"
+    health_out=$(curl -sS --max-time 5 "${base}/health" 2>&1 || true)
+    if command -v jq >/dev/null 2>&1 && jq -e . >/dev/null 2>&1 <<< "$health_out"; then
+        jq . <<< "$health_out"
+    else
+        printf '%s\n' "$health_out"
+    fi
+
+    echo ""
+    echo "[*] GET ${base}/server/info"
+    if [[ -z "$API_KEY" ]]; then
+        echo "[-] API key kosong; lewati endpoint terautentikasi."
+        return 1
+    fi
+    # Pass X-API-Key over curl stdin config so the secret never appears in argv.
+    info_out=$(printf 'header = "X-API-Key: %s"\n' "$API_KEY" \
+        | curl -sS --max-time 5 -K - "${base}/server/info" 2>&1 || true)
+    if command -v jq >/dev/null 2>&1 && jq -e . >/dev/null 2>&1 <<< "$info_out"; then
+        jq . <<< "$info_out"
+    else
+        printf '%s\n' "$info_out"
+    fi
+}
+
+tui_reveal_key() {
+    load_api_env
+    local domain
+    domain=$(get_api_domain)
+    clear
+    ui_box_top
+    ui_row_center 24 "${TH}API CREDENTIALS (SECRET)${NC}"
+    ui_box_bot
+    echo ""
+    echo -e "  ${DIM}Base URL :${NC} ${GR}https://${domain}/api/v1${NC}"
+    echo -e "  ${DIM}Local    :${NC} ${WH}http://127.0.0.1:${API_PORT}/api/v1${NC}"
+    if [[ -n "$API_KEY" ]]; then
+        echo -e "  ${DIM}API Key  :${NC} ${YL}${API_KEY}${NC}"
+    else
+        echo -e "  ${DIM}API Key  :${NC} ${RD}(belum dikonfigurasi)${NC}"
+    fi
+    echo ""
+    echo -e "  ${DIM}Header   : Authorization: Bearer <API_KEY>  atau  X-API-Key: <API_KEY>${NC}"
+    echo -e "  ${RD}Jaga kerahasiaan key ini dan jangan dibagikan ke publik.${NC}"
+    pause_enter
+}
+
+tui_config_allowlist() {
+    load_api_env
+    echo ""
+    echo -e "  ${DIM}Allowlist saat ini :${NC} ${WH}${API_ALLOW_IPS:-Any (semua IP dengan API key valid)}${NC}"
+    echo -e "  ${DIM}Contoh             : 1.2.3.4,5.6.7.8  (kosongkan untuk mengizinkan semua IP)${NC}"
+    local raw="" norm="" entry
+    read -rp "  IP Allowlist baru  : " raw || return 0
+    raw=$(trim_ws "$raw")
+    if [[ -n "$raw" ]]; then
+        local IFS=','
+        local -a parts=()
+        read -r -a parts <<< "$raw"
+        for entry in "${parts[@]}"; do
+            entry=$(trim_ws "$entry")
+            [[ -z "$entry" ]] && continue
+            if ! valid_ipv4 "$entry" && ! valid_ipv6 "$entry"; then
+                echo -e "  ${RD}[-] Format IP tidak valid: ${entry}${NC}"
+                pause_enter
+                return 1
+            fi
+            norm+="${norm:+,}${entry}"
+        done
+    fi
+    API_ALLOW_IPS="$norm"
+    if save_api_env; then
+        echo -e "  ${GR}[+] IP Allowlist diperbarui: ${API_ALLOW_IPS:-Any}${NC}"
+    else
+        echo -e "  ${RD}[-] Gagal menyimpan konfigurasi.${NC}"
+    fi
+    pause_enter
+}
+
+tui_config_cors() {
+    load_api_env
+    echo ""
+    echo -e "  ${DIM}CORS saat ini :${NC} ${WH}${API_CORS_ORIGINS:-disabled}${NC}"
+    echo -e "  ${DIM}Masukkan '*' untuk semua domain, 'none' untuk nonaktif,${NC}"
+    echo -e "  ${DIM}atau daftar origin dipisah koma: https://panel.example.com,https://app.example.com${NC}"
+    local raw="" norm="" entry
+    read -rp "  CORS Origins  : " raw || return 0
+    raw=$(trim_ws "$raw")
+    if [[ "$raw" == "*" ]]; then
+        norm="*"
+    elif [[ -z "$raw" || "${raw,,}" == "none" ]]; then
+        norm=""
+    else
+        local IFS=','
+        local -a parts=()
+        read -r -a parts <<< "$raw"
+        for entry in "${parts[@]}"; do
+            entry=$(trim_ws "$entry")
+            [[ -z "$entry" ]] && continue
+            if [[ ! "$entry" =~ ^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+                echo -e "  ${RD}[-] Origin tidak valid: ${entry} (gunakan format https://domain.com tanpa slash akhir)${NC}"
+                pause_enter
+                return 1
+            fi
+            norm+="${norm:+,}${entry}"
+        done
+    fi
+    API_CORS_ORIGINS="$norm"
+    if save_api_env; then
+        echo -e "  ${GR}[+] CORS Origins diperbarui: ${API_CORS_ORIGINS:-disabled}${NC}"
+    else
+        echo -e "  ${RD}[-] Gagal menyimpan konfigurasi.${NC}"
+    fi
+    pause_enter
+}
+
+tui_view_logs() {
+    clear
+    ui_box_top
+    ui_row_center 27 "${TH}RECENT REST API ACCESS LOGS${NC}"
+    ui_box_bot
+    echo ""
+    if [[ -r "$API_LOG_FILE" && -s "$API_LOG_FILE" ]]; then
+        tail -n 30 "$API_LOG_FILE"
+    else
+        echo -e "  ${DIM}Belum ada log di ${API_LOG_FILE}.${NC}"
+    fi
+    pause_enter
+}
+
+tui_examples() {
+    load_api_env
+    local domain base
+    domain=$(get_api_domain)
+    base="https://${domain}/api/v1"
+    clear
+    ui_box_top
+    ui_row_center 24 "${TH}API INTEGRATION EXAMPLES${NC}"
+    ui_box_bot
+    echo -e "  ${DIM}Ganti <YOUR_API_KEY> dengan key dari menu [03].${NC}"
+    echo ""
+    echo -e "${TH}[1] cURL (Endpoints, System Info, Create SSH, Trial Xray VLESS)${NC}"
+    cat <<EOF
+  curl -sS -H "X-API-Key: <YOUR_API_KEY>" "${base}/endpoints"
+  curl -sS -H "X-API-Key: <YOUR_API_KEY>" "${base}/vps/system"
+
+  curl -sS -X POST "${base}/ssh/users" \\
+    -H "Authorization: Bearer <YOUR_API_KEY>" \\
+    -H "Content-Type: application/json" \\
+    -d '{"username":"user01","password":"secret123","days":30,"limit_ip":2,"quota_gb":50}'
+
+  curl -sS -X POST "${base}/xray/vless/trial" \\
+    -H "X-API-Key: <YOUR_API_KEY>" \\
+    -H "Content-Type: application/json" \\
+    -d '{"minutes":60,"limit_ip":1}'
+EOF
+    echo ""
+    echo -e "${TH}[2] Bot WhatsApp / Bot Telegram (Node.js fetch)${NC}"
+    cat <<EOF
+  const API = "${base}";
+  const KEY = process.env.TUNNEL_API_KEY;
+  const res = await fetch(\`\${API}/xray/vmess/users\`, {
+    method: "POST",
+    headers: { "Authorization": \`Bearer \${KEY}\`, "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "buyer01", days: 30, limit_ip: 2, quota_gb: 100 })
+  });
+  const data = await res.json();
+EOF
+    echo ""
+    echo -e "${TH}[3] Bot Telegram (Python requests)${NC}"
+    cat <<EOF
+  import os, requests
+  r = requests.post(
+      "${base}/ssh/trial",
+      headers={"X-API-Key": os.environ["TUNNEL_API_KEY"]},
+      json={"minutes": 60, "limit_ip": 1},
+      timeout=15,
+  )
+  print(r.json())
+EOF
+    echo ""
+    echo -e "${TH}[4] Website Panel (Browser fetch with CORS)${NC}"
+    cat <<EOF
+  fetch("${base}/ssh/users", {
+    headers: { "X-API-Key": apiKey }
+  }).then(r => r.json()).then(console.log);
+EOF
+    pause_enter
+}
+
+run_tui() {
+    while true; do
+        load_api_env
+        local st st_col domain masked allow_disp cors_disp
+        st=$(get_api_status)
+        if [[ "$st" == "ACTIVE" ]]; then
+            st_col="$GR"
+        else
+            st_col="$RD"
+        fi
+        domain=$(get_api_domain)
+        masked=$(mask_api_key "$API_KEY")
+        allow_disp="${API_ALLOW_IPS:-Any (API key required)}"
+        cors_disp="${API_CORS_ORIGINS:-disabled}"
+
+        clear
+        ui_box_top
+        ui_row_center 26 "${TH}REST API MANAGER (FULL VPS)${NC}"
+        ui_section "STATUS & ENDPOINT"
+        ui_info_row "Status"    "$st (127.0.0.1:${API_PORT})" "$st_col"
+        ui_info_row "Base URL"  "https://${domain}/api/v1"    "$TH"
+        ui_info_row "API Key"   "$masked"                     "$YL"
+        ui_info_row "Allow IP"  "$allow_disp"                 "$WH"
+        ui_info_row "CORS"      "$cors_disp"                  "$WH"
+        ui_section "API CONTROLS"
+        ui_menu_row "01" "Enable / Start REST API"
+        ui_menu_row "02" "Disable / Stop REST API"
+        ui_menu_row "03" "Reveal Full API Key & Base URL"
+        ui_menu_row "04" "Rotate / Generate New API Key"
+        ui_menu_row "05" "Configure IP Allowlist"
+        ui_menu_row "06" "Configure CORS Allowed Origins"
+        ui_menu_row "07" "Test API Health & Server Info"
+        ui_menu_row "08" "View Recent API Access Logs"
+        ui_menu_row "09" "Copyable Integration Examples"
+        ui_box_mid
+        ui_row_center 22 "${TH}[00]${NC} ${WH}Back to Main Menu${NC}"
+        ui_box_bot
+        echo ""
+        printf "  %b♥%b %bSelect option [1-9, 0]%b : " "$HT" "$NC" "$WH" "$NC"
+        local opt=""
+        read -r opt || break
+        case "$opt" in
+            1|01) echo ""; cmd_enable; pause_enter ;;
+            2|02) echo ""; cmd_disable; pause_enter ;;
+            3|03) tui_reveal_key ;;
+            4|04) echo ""; cmd_rotate_key; pause_enter ;;
+            5|05) tui_config_allowlist ;;
+            6|06) tui_config_cors ;;
+            7|07) echo ""; cmd_test; pause_enter ;;
+            8|08) tui_view_logs ;;
+            9|09) tui_examples ;;
+            0|00|x|X|"") break ;;
+            *) echo -e "  ${RD}Pilihan tidak valid.${NC}"; sleep 1 ;;
+        esac
+    done
+}
+
+case "${1:-}" in
+    "")          run_tui ;;
+    status)      cmd_status ;;
+    key)         cmd_key ;;
+    rotate-key)  shift; cmd_rotate_key "$@" ;;
+    enable)      cmd_enable ;;
+    disable)     cmd_disable ;;
+    test)        cmd_test ;;
+    *)
+        echo "Usage: api-mgr [status|key|rotate-key|enable|disable|test]" >&2
+        exit 2
+        ;;
+esac
