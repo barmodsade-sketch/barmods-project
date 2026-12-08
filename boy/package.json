@@ -1,0 +1,14 @@
+{
+  "name": "doctor-barmods-telegram-bot",
+  "version": "2.6.0",
+  "description": "Node.js Telegram Bot untuk kontrol penuh VPS Tunneling Doctor Barmods via REST API + Lisensi IP GitHub (mendukung mode Terintegrasi VPS Lokal auto-sync & Pterodactyl Panel Multi-VPS)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js && node --check lib/env.js && node --check lib/store.js && node --check lib/telegram.js && node --check lib/vps-http.js && node --check lib/vps-endpoints.js && node --check lib/vps-api.js && node --check lib/formatters-vps.js && node --check lib/formatters.js && node --check lib/keyboards.js && node --check lib/github-license.js && node --check lib/license-store.js && node --check lib/license-formatters.js && node --check lib/license-handlers.js && node --check lib/wizards.js && node --check lib/callbacks.js && node --check lib/handlers.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {}
+}

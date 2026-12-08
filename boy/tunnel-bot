@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TUNNEL_LIB_PATH="${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+if [[ -r "$TUNNEL_LIB_PATH" ]]; then
+    # shellcheck disable=SC1090
+    source "$TUNNEL_LIB_PATH"
+else
+    echo "tunnel-bot: tunnel-lib tidak ditemukan di ${TUNNEL_LIB_PATH}" >&2
+    exit 1
+fi
+
+node_version_ok() {
+    local bin="${1:-}" ver=""
+    [[ -n "$bin" && -x "$bin" ]] || return 1
+    ver=$("$bin" -v 2>/dev/null || true)
+    [[ "$ver" =~ ^v([0-9]+) ]] && (( 10#${BASH_REMATCH[1]} >= 18 ))
+}
+
+resolve_node_bin() {
+    local cand=""
+    cand="${TUNNEL_NODE_BIN:-/usr/local/lib/tunnel-node/bin/node}"
+    if node_version_ok "$cand"; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    cand=$(command -v node 2>/dev/null || true)
+    if node_version_ok "$cand"; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    return 1
+}
+
+NODE_BIN=""
+if ! NODE_BIN=$(resolve_node_bin); then
+    echo "tunnel-bot: Node.js >= 18 tidak ditemukan. Jalankan 'bot-mgr install-runtime' atau menu [05] Bot Telegram." >&2
+    exit 1
+fi
+
+BOT_ENV_FILE="${TUNNEL_BOT_ENV:-/etc/tunnel/bot.env}"
+BOT_ENV_ALLOWED_KEYS='^(BOT_TOKEN|ADMIN_IDS|VPS_NAME|GITHUB_TOKEN|GITHUB_REPO|GITHUB_BRANCH|GITHUB_LICENSE_PATH|VPS_API_ENV_FILE|TUNNEL_BOT_DATA_DIR|TUNNEL_API_INSECURE)$'
+
+BOT_TOKEN="${BOT_TOKEN:-}"
+ADMIN_IDS="${ADMIN_IDS:-}"
+VPS_NAME="${VPS_NAME:-}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+GITHUB_REPO="${GITHUB_REPO:-}"
+GITHUB_BRANCH="${GITHUB_BRANCH:-}"
+GITHUB_LICENSE_PATH="${GITHUB_LICENSE_PATH:-}"
+VPS_API_ENV_FILE="${VPS_API_ENV_FILE:-}"
+TUNNEL_BOT_DATA_DIR="${TUNNEL_BOT_DATA_DIR:-}"
+TUNNEL_API_INSECURE="${TUNNEL_API_INSECURE:-}"
+
+if [[ ! -r "$BOT_ENV_FILE" ]]; then
+    echo "tunnel-bot: file konfigurasi ${BOT_ENV_FILE} tidak ditemukan. Jalankan 'bot-mgr setup'." >&2
+    exit 1
+fi
+safe_load_conf "$BOT_ENV_FILE" "$BOT_ENV_ALLOWED_KEYS" || {
+    echo "tunnel-bot: gagal memuat ${BOT_ENV_FILE}" >&2
+    exit 1
+}
+
+if [[ -z "$BOT_TOKEN" ]]; then
+    echo "tunnel-bot: BOT_TOKEN kosong di ${BOT_ENV_FILE}" >&2
+    exit 1
+fi
+if [[ -z "$ADMIN_IDS" ]]; then
+    echo "tunnel-bot: ADMIN_IDS kosong di ${BOT_ENV_FILE}" >&2
+    exit 1
+fi
+
+VPS_API_ENV_FILE="${VPS_API_ENV_FILE:-/etc/tunnel/api.env}"
+TUNNEL_BOT_DATA_DIR="${TUNNEL_BOT_DATA_DIR:-/etc/tunnel/bot-data}"
+VPS_NAME="${VPS_NAME:-$(hostname 2>/dev/null || echo 'VPS Lokal')}"
+
+mkdir -p "$TUNNEL_BOT_DATA_DIR"
+chmod 700 "$TUNNEL_BOT_DATA_DIR"
+
+BOT_ENTRY="${TUNNEL_BOT_DIR:-/usr/local/lib/tunnel-bot}/index.js"
+if [[ ! -r "$BOT_ENTRY" ]]; then
+    echo "tunnel-bot: entry point tidak ditemukan di ${BOT_ENTRY}" >&2
+    exit 1
+fi
+
+export BOT_TOKEN ADMIN_IDS VPS_NAME GITHUB_TOKEN GITHUB_REPO GITHUB_BRANCH \
+    GITHUB_LICENSE_PATH VPS_API_ENV_FILE TUNNEL_BOT_DATA_DIR TUNNEL_API_INSECURE
+
+exec "$NODE_BIN" "$BOT_ENTRY"
