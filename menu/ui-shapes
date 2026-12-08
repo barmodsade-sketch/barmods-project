@@ -1,0 +1,348 @@
+# =====================================================================
+# DOCTOR BARMODS - SHARED MULTI-SHAPE TERMINAL UI LIBRARY (WIDTH 67)
+# Shapes: love | circle | box | triangle | diamond | hexagon
+# =====================================================================
+
+UI_TOT=67; UI_W=65; _UI_VLEN=0
+UI_STYLE="${UI_STYLE:-love}"
+UI_INFO_LABEL_W="${UI_INFO_LABEL_W:-7}"
+
+[[ -n "${WH:-}" ]]  || WH='\033[1;37m'
+[[ -n "${DIM:-}" ]] || DIM='\033[2m'
+[[ -n "${RD:-}" ]]  || RD='\033[0;31m'
+[[ -n "${NC:-}" ]]  || NC='\033[0m'
+[[ -n "${TH:-}" ]]  || TH='\033[1;95m'
+[[ -n "${TH2:-}" ]] || TH2='\033[0;35m'
+[[ -n "${HT:-}" ]]  || HT='\033[1;91m'
+
+_ui_vlen() {
+    local s="" re=$'\x1b\[[0-9;]*[A-Za-z]'
+    printf -v s '%b' "$1"
+    while [[ "$s" =~ $re ]]; do s="${s//"${BASH_REMATCH[0]}"/}"; done
+    _UI_VLEN=${#s}
+}
+
+ui_repeat() {
+    local ch="$1" n="$2" out="" i
+    (( n <= 0 )) && return
+    for (( i = 0; i < n; i++ )); do out+="$ch"; done
+    printf '%s' "$out"
+}
+
+ui_trunc() {
+    (( ${#1} > $2 )) && printf '%s..' "${1:0:$(( $2 - 2 ))}" || printf '%s' "$1"
+}
+
+ui_cstr() {
+    local s w="$2" len lpad rpad
+    s=$(ui_trunc "$1" "$w"); len=${#s}
+    lpad=$(( (w - len) / 2 )); (( lpad < 0 )) && lpad=0
+    rpad=$(( w - len - lpad )); (( rpad < 0 )) && rpad=0
+    printf '%*s%s%*s' "$lpad" "" "$s" "$rpad" ""
+}
+
+_ui_cbox() {
+    local out_var="$1" s="$2" w="$3" lp rp
+    _ui_vlen "$s"
+    lp=$(( (w - _UI_VLEN) / 2 )); (( lp < 0 )) && lp=0
+    rp=$(( w - _UI_VLEN - lp )); (( rp < 0 )) && rp=0
+    printf -v "$out_var" '%*s%b%*s' "$lp" "" "$s" "$rp" ""
+}
+
+_ui_peak() {
+    local f="$1" ic="$2" mid="${3:- }" seg
+    seg=$(ui_repeat "$f" 9)
+    printf "%b%*s%b%s%b%*s%b\n" "$TH" 33 "" "$HT" "$ic" "$TH" 33 "" "$NC"
+    printf "%b%*s╱%s' '%s╲%*s%b\n" "$TH" 22 "" "$seg" "$seg" 22 "" "$NC"
+    printf "%b%*s╱%s'%*s%b%s%b%*s'%s╲%*s%b\n" "$TH" 11 "" "$seg" 11 "" "$HT" "$mid" "$TH" 11 "" "$seg" 11 "" "$NC"
+}
+
+ui_normalize_style() {
+    local bar="━"
+    case "${UI_STYLE,,}" in
+        circle)   UI_STYLE="circle";   UI_ICON="◉"; UI_OUTLINE="○"; UI_SIDE_L="("; UI_SIDE_R=")"; UI_STYLE_LABEL="Bulet / Oval" ;;
+        box)      UI_STYLE="box";      UI_ICON="■"; UI_OUTLINE="▪"; UI_SIDE_L="║"; UI_SIDE_R="║"; UI_STYLE_LABEL="Kotak / Box"; bar="═" ;;
+        triangle) UI_STYLE="triangle"; UI_ICON="▲"; UI_OUTLINE="△"; UI_SIDE_L="│"; UI_SIDE_R="│"; UI_STYLE_LABEL="Segitiga / Pyramid" ;;
+        diamond)  UI_STYLE="diamond";  UI_ICON="◆"; UI_OUTLINE="◇"; UI_SIDE_L="│"; UI_SIDE_R="│"; UI_STYLE_LABEL="Diamond / Ketupat" ;;
+        hexagon)  UI_STYLE="hexagon";  UI_ICON="⬢"; UI_OUTLINE="⬡"; UI_SIDE_L="│"; UI_SIDE_R="│"; UI_STYLE_LABEL="Hexagon / Cyber" ;;
+        *)        UI_STYLE="love";     UI_ICON="♥"; UI_OUTLINE="♡"; UI_SIDE_L="│"; UI_SIDE_R="│"; UI_STYLE_LABEL="Love / Heart" ;;
+    esac
+    DBL="   ${UI_OUTLINE}$(ui_repeat "$bar" 59)${UI_OUTLINE}   "
+    SGL="   ${UI_OUTLINE}$(ui_repeat "─" 59)${UI_OUTLINE}   "
+}
+
+print_dbl() { printf "%b%s%b\n" "$TH" "$DBL" "$NC"; }
+print_sgl() { printf "%b%s%b\n" "$TH2" "$SGL" "$NC"; }
+print_center() {
+    local txt="$1" col="${2:-$TH}" pad
+    pad=$(( (UI_TOT - ${#txt}) / 2 )); (( pad < 0 )) && pad=0
+    printf "%b%*s%s%b\n" "$col" "$pad" "" "$txt" "$NC"
+}
+
+# heart_row <indent> <left_edge> <right_edge> <l|c> <formatted_content>
+heart_row() {
+    local ind="$1" lch="$2" rch="$3" align="$4" content="$5" inner pad lpad rpad
+    _ui_vlen "$content"
+    inner=$(( UI_TOT - 2 * ind - ${#lch} - ${#rch} ))
+    if [[ "$align" == "c" ]]; then
+        lpad=$(( (inner - _UI_VLEN) / 2 )); (( lpad < 0 )) && lpad=0
+        rpad=$(( inner - _UI_VLEN - lpad )); (( rpad < 0 )) && rpad=0
+        printf "%*s%b%s%b%*s%b%*s%b%s%b%*s\n" \
+            "$ind" "" "$TH2" "$lch" "$NC" "$lpad" "" "$content" "$rpad" "" "$TH2" "$rch" "$NC" "$ind" ""
+    else
+        pad=$(( inner - _UI_VLEN )); (( pad < 0 )) && pad=0
+        printf "%*s%b%s%b%b%*s%b%s%b%*s\n" \
+            "$ind" "" "$TH2" "$lch" "$NC" "$content" "$pad" "" "$TH2" "$rch" "$NC" "$ind" ""
+    fi
+}
+
+# heart_sec <indent> <left_edge> <right_edge> <title> [right_formatted]
+heart_sec() {
+    local ind="$1" lch="$2" rch="$3" title="$4" rfmt="${5:-}" inner fill dash="─"
+    [[ "$UI_STYLE" == "box" ]] && dash="═"
+    inner=$(( UI_TOT - 2 * ind - ${#lch} - ${#rch} ))
+    if [[ -n "$rfmt" ]]; then
+        _ui_vlen "$rfmt"
+        fill=$(( inner - 8 - ${#title} - _UI_VLEN )); (( fill < 1 )) && fill=1
+        printf "%*s%b%s %b%s%b %b%s%b %b%s%b %b %b%s %s%b%*s\n" \
+            "$ind" "" "$TH2" "$lch" "$HT" "$UI_ICON" "$NC" "$TH" "$title" "$NC" \
+            "$TH2" "$(ui_repeat "$dash" "$fill")" "$NC" "$rfmt" "$TH2" "$dash" "$rch" "$NC" "$ind" ""
+    else
+        fill=$(( inner - 5 - ${#title} )); (( fill < 1 )) && fill=1
+        printf "%*s%b%s %b%s%b %b%s%b %b%s %s%b%*s\n" \
+            "$ind" "" "$TH2" "$lch" "$HT" "$UI_ICON" "$NC" "$TH" "$title" "$NC" \
+            "$TH2" "$(ui_repeat "$dash" "$fill")" "$rch" "$NC" "$ind" ""
+    fi
+}
+
+ui_box_top() {
+    case "$UI_STYLE" in
+        circle)
+            printf "%b         .━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━.         %b\n" "$TH" "$NC"
+            printf "%b     ╭──'                                                 '──╮     %b\n" "$TH" "$NC"
+            printf "%b  ╭─'                                                         '─╮  %b\n" "$TH" "$NC"
+            printf "%b╭'────────────────────────────── %b◉%b ──────────────────────────────'╮%b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+        box)
+            printf "%b╔%s╗%b\n" "$TH" "$(ui_repeat "═" 65)" "$NC" ;;
+        triangle)
+            _ui_peak "━" "▲"
+            printf "%b╱━━━━━━━━━'───────────────────── %b▲%b ─────────────────────'━━━━━━━━━╲%b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+        diamond)
+            _ui_peak "─" "◆" "◇"
+            printf "%b╱─────────'───────────────────── %b◆%b ─────────────────────'─────────╲%b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+        hexagon)
+            printf "%b      ╱━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╲      %b\n" "$TH" "$NC"
+            printf "%b   ╱'                                                         '╲   %b\n" "$TH" "$NC"
+            printf "%b╱'────────────────────────────── %b⬢%b ──────────────────────────────'╲%b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+        *)
+            printf "%b         .━━━━━━━━━━━━━━━.               .━━━━━━━━━━━━━━━.         %b\n" "$TH" "$NC"
+            printf "%b      ╱'                  '╲           ╱'                  '╲      %b\n" "$TH" "$NC"
+            printf "%b   ╱'                       '╲       ╱'                       '╲   %b\n" "$TH" "$NC"
+            printf "%b ╱'                           '╲ %b♥%b ╱'                           '╲ %b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+    esac
+}
+
+ui_box_mid() {
+    if [[ "$UI_STYLE" == "box" ]]; then
+        heart_row 0 "╠" "╣" c "${TH2}$(ui_repeat "═" 31) ${HT}${UI_ICON}${TH2} $(ui_repeat "═" 31)${NC}"
+    else
+        heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" c "${TH2}$(ui_repeat "─" 28) ${HT}${UI_ICON}${TH2} $(ui_repeat "─" 28)${NC}"
+    fi
+}
+
+ui_box_bot() {
+    case "$UI_STYLE" in
+        circle)
+            printf "%b╰'────────────────────────────── %b○%b ──────────────────────────────'╯%b\n" "$TH2" "$HT" "$TH2" "$NC"
+            printf "%b  ╰─'                                                         '─╯  %b\n" "$TH" "$NC"
+            printf "%b     ╰──'                                                 '──╯     %b\n" "$TH" "$NC"
+            printf "%b         '━━━━━━━━━━━━━━━━━━━━━━ %b◉%b ━━━━━━━━━━━━━━━━━━━━━━'         %b\n" "$TH" "$HT" "$TH" "$NC" ;;
+        box)
+            printf "%b╚%s╝%b\n" "$TH" "$(ui_repeat "═" 65)" "$NC" ;;
+        triangle)
+            printf "%b╠%s╣%b\n" "$TH2" "$(ui_repeat "═" 65)" "$NC"
+            printf "%b╚%s %b▲%b %s╝%b\n" "$TH" "$(ui_repeat "═" 31)" "$HT" "$TH" "$(ui_repeat "═" 31)" "$NC" ;;
+        diamond)
+            printf "%b╲─────────'───────────────────── %b◆%b ─────────────────────'─────────╱%b\n" "$TH2" "$HT" "$TH2" "$NC"
+            printf "%b           ╲─────────'           %b◇%b           '─────────╱           %b\n" "$TH" "$HT" "$TH" "$NC"
+            printf "%b                      ╲─────────' '─────────╱                      %b\n" "$TH" "$NC"
+            printf "%b                                 %b◆%b                                 %b\n" "$TH" "$HT" "$TH" "$NC" ;;
+        hexagon)
+            printf "%b╲'────────────────────────────── %b⬢%b ──────────────────────────────'╱%b\n" "$TH2" "$HT" "$TH2" "$NC"
+            printf "%b   ╲'                                                         '╱   %b\n" "$TH" "$NC"
+            printf "%b      ╲━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╱      %b\n" "$TH" "$NC" ;;
+        *)
+            printf "%b ╲___                                                         ___╱ %b\n" "$TH2" "$NC"
+            printf "%b     ╲______                                           ______╱     %b\n" "$TH2" "$NC"
+            printf "%b            ╲________                         ________╱            %b\n" "$TH" "$NC"
+            printf "%b                     ╲________       ________╱                     %b\n" "$TH" "$NC"
+            printf "%b                              ╲  %b♥%b  ╱                              %b\n" "$TH" "$HT" "$TH" "$NC"
+            printf "%b                                 ♥                                 %b\n" "$HT" "$NC" ;;
+    esac
+}
+
+ui_heart_header() {
+    local title col="${2:-$TH}" row
+    title=$(ui_trunc "$1" 51)
+    row="${HT}${UI_ICON}${NC} ${col}${title}${NC} ${HT}${UI_ICON}${NC}"
+    case "$UI_STYLE" in
+        circle)
+            printf "%b    ╭%s╮    %b\n" "$TH" "$(ui_repeat "─" 57)" "$NC"
+            heart_row 2 "(" ")" c "$row"
+            printf "%b    ╰%s╯    %b\n" "$TH2" "$(ui_repeat "─" 57)" "$NC" ;;
+        box)
+            printf "%b╔%s╗%b\n" "$TH" "$(ui_repeat "═" 65)" "$NC"
+            heart_row 0 "║" "║" c "$row"
+            printf "%b╚%s╝%b\n" "$TH" "$(ui_repeat "═" 65)" "$NC" ;;
+        triangle)
+            printf "%b                                 %b▲%b                                 %b\n" "$TH" "$HT" "$TH" "$NC"
+            printf "%b             ╱━━━━━━━━━━━━━━━━━━' '━━━━━━━━━━━━━━━━━━╲             %b\n" "$TH" "$NC"
+            heart_row 4 "│" "│" c "$row"
+            printf "%b    ╚%s╝    %b\n" "$TH2" "$(ui_repeat "═" 57)" "$NC" ;;
+        diamond)
+            printf "%b                                 %b◆%b                                 %b\n" "$TH" "$HT" "$TH" "$NC"
+            printf "%b            ╱───────────────────' '───────────────────╲            %b\n" "$TH" "$NC"
+            heart_row 4 "│" "│" c "$row"
+            printf "%b            ╲─────────────────── %b◆%b ───────────────────╱            %b\n" "$TH2" "$HT" "$TH2" "$NC" ;;
+        hexagon)
+            printf "%b    ╱%s╲    %b\n" "$TH" "$(ui_repeat "━" 57)" "$NC"
+            heart_row 2 "│" "│" c "$row"
+            printf "%b    ╲%s╱    %b\n" "$TH2" "$(ui_repeat "━" 57)" "$NC" ;;
+        *)
+            printf "%b        .━━━━━━━━━━━.                         .━━━━━━━━━━━.        %b\n" "$TH" "$NC"
+            printf "%b     ╱'               '╲        %b╲%b♥%b╱%b        ╱'               '╲     %b\n" "$TH2" "$TH" "$HT" "$TH" "$TH2" "$NC"
+            heart_row 4 "│" "│" c "$row"
+            printf "%b     '╲_____________________________________________________╱'     %b\n" "$TH2" "$NC" ;;
+    esac
+}
+
+ui_section()    { heart_sec 0 "$UI_SIDE_L" "$UI_SIDE_R" "$1" "${3:-}"; }
+ui_row_center() { heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" c "$2"; }
+ui_row()        { local a="l"; [[ "$1" == "c" ]] && a="c"; heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" "$a" "$2"; }
+
+ui_info_row() {
+    local k="$1" v="$2" c="${3:-$WH}" lw="${UI_INFO_LABEL_W:-7}" vmax
+    [[ "$lw" =~ ^[0-9]+$ ]] || lw=7
+    vmax=$(( UI_W - lw - 7 )); (( vmax < 10 )) && vmax=10
+    v=$(ui_trunc "$v" "$vmax")
+    heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" l "  ${DIM}$(printf '%-*s' "$lw" "$k")${NC} ${DIM}:${NC} ${c}${v}${NC}"
+}
+
+ui_kv_row() {
+    local k1="$1" v1="$2" c1="${3:-$WH}" k2="$4" v2="$5" c2="${6:-$WH}"
+    v1=$(ui_trunc "$v1" 20); v2=$(ui_trunc "$v2" 18)
+    heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" l "  ${DIM}$(printf '%-7s' "$k1")${NC} ${DIM}:${NC} ${c1}$(printf '%-20s' "$v1")${NC}  ${DIM}$(printf '%-6s' "$k2")${NC} ${DIM}:${NC} ${c2}$(printf '%-18s' "$v2")${NC}"
+}
+
+ui_menu_row() {
+    local n1="$1" l1="$2" n2="${3:-}" l2="${4:-}"
+    if [[ -n "$n2" ]]; then
+        l1=$(ui_trunc "$l1" 24); l2=$(ui_trunc "$l2" 24)
+        heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" l "  ${TH}[${n1}]${NC} ${WH}$(printf '%-24s' "$l1")${NC}  ${TH}[${n2}]${NC} ${WH}$(printf '%-24s' "$l2")${NC}"
+    else
+        heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" l "  ${TH}[${n1}]${NC} ${WH}$(ui_trunc "$l1" 55)${NC}"
+    fi
+}
+
+ui_main_crown() {
+    local left_title="$1" right_title="$2" left_sub="$3" right_sub="$4" lt rt ls="" rs=""
+    case "$UI_STYLE" in
+        circle)
+            lt=$(ui_cstr "$left_title" 26); rt=$(ui_cstr "$right_title" 26)
+            _ui_cbox ls "$left_sub" 27; _ui_cbox rs "$right_sub" 27
+            printf "%b         .━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━.         %b\n" "$TH" "$NC"
+            printf "%b     ╭──'                                                 '──╮     %b\n" "$TH" "$NC"
+            printf "%b  ╭─' %b%s%b %b◉%b %b%s%b '─╮  %b\n" "$TH" "$WH" "$lt" "$NC" "$HT" "$NC" "$WH" "$rt" "$TH" "$NC"
+            printf "%b╭'%b   %s %b│%b %s   %b'╮%b\n" "$TH" "$NC" "$ls" "$TH2" "$NC" "$rs" "$TH" "$NC"
+            printf "%b(%s %b◉%b %s)%b\n" "$TH2" "$(ui_repeat "─" 31)" "$HT" "$TH2" "$(ui_repeat "─" 31)" "$NC" ;;
+        box)
+            lt=$(ui_cstr "$left_title" 32); rt=$(ui_cstr "$right_title" 32)
+            _ui_cbox ls "$left_sub" 32; _ui_cbox rs "$right_sub" 32
+            printf "%b╔%s╦%s╗%b\n" "$TH" "$(ui_repeat "═" 32)" "$(ui_repeat "═" 32)" "$NC"
+            printf "%b║%b%s%b║%b%s%b║%b\n" "$TH" "$WH" "$lt" "$TH" "$WH" "$rt" "$TH" "$NC"
+            printf "%b║%b%s%b║%b%s%b║%b\n" "$TH2" "$NC" "$ls" "$TH2" "$NC" "$rs" "$TH2" "$NC"
+            printf "%b╠%s╩%s╣%b\n" "$TH2" "$(ui_repeat "═" 32)" "$(ui_repeat "═" 32)" "$NC" ;;
+        triangle|diamond)
+            local f="━"; [[ "$UI_STYLE" == "diamond" ]] && f="─"
+            lt=$(ui_cstr "$left_title" 25); rt=$(ui_cstr "$right_title" 25)
+            _ui_cbox ls "$left_sub" 30; _ui_cbox rs "$right_sub" 30
+            _ui_peak "$f" "$UI_ICON" "$UI_OUTLINE"
+            printf "%b     ╱'%b%s%b %b%s%b %b%s%b'╲     %b\n" "$TH" "$WH" "$lt" "$NC" "$HT" "$UI_ICON" "$NC" "$WH" "$rt" "$TH" "$NC"
+            printf "%b╱'%b%s %b│%b %s%b'╲%b\n" "$TH2" "$NC" "$ls" "$TH2" "$NC" "$rs" "$TH2" "$NC" ;;
+        hexagon)
+            lt=$(ui_cstr "$left_title" 27); rt=$(ui_cstr "$right_title" 27)
+            _ui_cbox ls "$left_sub" 30; _ui_cbox rs "$right_sub" 30
+            printf "%b      ╱━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╲      %b\n" "$TH" "$NC"
+            printf "%b   ╱'%b%s%b %b⬢%b %b%s%b'╲   %b\n" "$TH" "$WH" "$lt" "$NC" "$HT" "$NC" "$WH" "$rt" "$TH" "$NC"
+            printf "%b╱'%b%s %b│%b %s%b'╲%b\n" "$TH2" "$NC" "$ls" "$TH2" "$NC" "$rs" "$TH2" "$NC"
+            printf "%b│%s %b⬢%b %s│%b\n" "$TH2" "$(ui_repeat "─" 31)" "$HT" "$TH2" "$(ui_repeat "─" 31)" "$NC" ;;
+        *)
+            lt=$(ui_cstr "$left_title" 25); rt=$(ui_cstr "$right_title" 25)
+            _ui_cbox ls "$left_sub" 29; _ui_cbox rs "$right_sub" 29
+            printf "%b      .━━━━━━━━━━━━━━━━━━━.             .━━━━━━━━━━━━━━━━━━━.      %b\n" "$TH" "$NC"
+            printf "%b    ╱'                     '╲         ╱'                     '╲    %b\n" "$TH" "$NC"
+            printf "%b  ╱'%b%s%b'╲     ╱'%b%s%b'╲  %b\n" "$TH" "$WH" "$lt" "$TH" "$WH" "$rt" "$TH" "$NC"
+            printf "%b ╱%b%s%b╲   ╱%b%s%b╲ %b\n" "$TH" "$NC" "$ls" "$TH" "$NC" "$rs" "$TH" "$NC"
+            printf "%b│                               %b╲%b♥%b╱%b                               │%b\n" "$TH2" "$TH" "$HT" "$TH" "$TH2" "$NC" ;;
+    esac
+}
+
+heart_crown_main() { ui_main_crown "$@"; }
+
+ui_main_sec() {
+    local step="$1" title="$2" rfmt="${3:-}"
+    case "$UI_STYLE" in
+        love)    (( step == 0 )) && heart_sec 0 "│" "│" "$title" "$rfmt" || heart_sec "$step" "╲" "╱" "$title" "$rfmt" ;;
+        diamond) (( step == 0 )) && heart_sec 0 "│" "│" "$title" "$rfmt" || heart_sec $(( step == 1 ? 1 : 3 )) "╲" "╱" "$title" "$rfmt" ;;
+        *)       heart_sec 0 "$UI_SIDE_L" "$UI_SIDE_R" "$title" "$rfmt" ;;
+    esac
+}
+
+ui_main_row() {
+    local love_ind="$1" love_lch="$2" love_rch="$3" align="$4" content="$5"
+    case "$UI_STYLE" in
+        love)    heart_row "$love_ind" "$love_lch" "$love_rch" "$align" "$content" ;;
+        diamond)
+            local ind="$love_ind" max_ind
+            (( ind >= 5 )) && ind=$(( ind - 1 )); (( ind > 8 )) && ind=8
+            _ui_vlen "$content"
+            max_ind=$(( (UI_TOT - 2 - _UI_VLEN) / 2 )); (( max_ind < 0 )) && max_ind=0
+            (( ind > max_ind )) && ind=$max_ind
+            heart_row "$ind" "╲" "╱" "$align" "$content" ;;
+        *)       heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" "$align" "$content" ;;
+    esac
+}
+
+ui_main_footer() {
+    local tip ctrl
+    tip=$(ui_trunc "${1:-}" 21)
+    ctrl="${RD}[r]${NC} ${WH}Reboot${NC}      ${DIM}[x]${NC} ${WH}Exit${NC}"
+    case "$UI_STYLE" in
+        love)
+            heart_row 13 "'╲" "╱'" c "${TH2}$(ui_repeat "─" 14) ${HT}♥${TH2} $(ui_repeat "─" 14)${NC}"
+            heart_row 15 "'╲" "╱'" c "$ctrl"
+            heart_row 18 "'╲" "╱'" c "${HT}♥${NC} ${DIM}${tip}${NC} ${HT}♥${NC}"
+            printf "%*s%b'╲%s╱'%b%*s\n" 21 "" "$TH2" "$(ui_repeat " " 21)" "$NC" 21 ""
+            printf "%*s%b'╲%s╱'%b%*s\n" 24 "" "$TH2" "$(ui_repeat " " 15)" "$NC" 24 ""
+            printf "%*s%b'╲%s╱'%b%*s\n" 27 "" "$TH"  "$(ui_repeat " " 9)"  "$NC" 27 ""
+            printf "%*s%b'╲%s╱'%b%*s\n" 30 "" "$TH"  "$(ui_repeat " " 3)"  "$NC" 30 ""
+            printf "%*s%b╲%b♥%b╱%b%*s\n" 32 "" "$TH" "$HT" "$TH" "$NC" 32 ""
+            printf "%*s%b♥%b%*s\n" 33 "" "$HT" "$NC" 33 "" ;;
+        diamond)
+            heart_row 11 "╲" "╱" c "${TH2}$(ui_repeat "─" 17) ${HT}◆${TH2} $(ui_repeat "─" 17)${NC}"
+            heart_row 13 "╲" "╱" c "$ctrl"
+            heart_row 16 "╲" "╱" c "${HT}◆${NC} ${DIM}${tip}${NC} ${HT}◆${NC}"
+            printf "%*s%b╲───%s%b◇%b%s───╱%b%*s\n" 19 "" "$TH2" "$(ui_repeat " " 10)" "$HT" "$TH2" "$(ui_repeat " " 10)" "$NC" 19 ""
+            printf "%*s%b╲───%s───╱%b%*s\n" 23 "" "$TH2" "$(ui_repeat " " 13)" "$NC" 23 ""
+            printf "%*s%b╲───%s───╱%b%*s\n" 27 "" "$TH"  "$(ui_repeat " " 5)"  "$NC" 27 ""
+            printf "%*s%b╲ %b◆%b ╱%b%*s\n" 31 "" "$TH" "$HT" "$TH" "$NC" 31 ""
+            printf "%*s%b◆%b%*s\n" 33 "" "$HT" "$NC" 33 "" ;;
+        *)
+            ui_box_mid
+            heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" c "$ctrl"
+            heart_row 0 "$UI_SIDE_L" "$UI_SIDE_R" c "${HT}${UI_ICON}${NC} ${DIM}${tip}${NC} ${HT}${UI_ICON}${NC}"
+            ui_box_bot ;;
+    esac
+}
+
+ui_normalize_style
