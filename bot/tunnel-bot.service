@@ -1,0 +1,18 @@
+[Unit]
+Description=Doctor Barmods Integrated Telegram Bot
+After=network-online.target tunnel-api.service
+Wants=network-online.target tunnel-api.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tunnel-bot
+WorkingDirectory=/usr/local/lib/tunnel-bot
+Restart=always
+RestartSec=3s
+LimitNOFILE=4096
+UMask=0077
+StandardOutput=append:/var/log/tunnel-bot.log
+StandardError=append:/var/log/tunnel-bot.log
+
+[Install]
+WantedBy=multi-user.target
